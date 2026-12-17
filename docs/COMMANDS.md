@@ -50,6 +50,28 @@ Comments on GitHub issues and pull requests run commands that fund bounties, req
 - **Parse error:** "Invalid amount "{value}". Usage: `/bounty <amount> [USDC|XLM] [<days>d]`"
 - **Syntax help:** Shows full usage on any parse error
 
+## Extend a deadline
+
+**Syntax:**
+```
+/bounty extend <days>d
+```
+
+**Permission:** Requires write access to the repository.
+
+**Where:** Comments on an issue with an open bounty.
+
+**What happens:** The bot replies with a link to the bounty page and the resulting deadline (current deadline plus `<days>`). Nothing changes until the maintainer wallet signs the transaction.
+
+**Limits:** `<days>` is 1-999, and the new deadline may be at most the contract's `max_duration_secs` from now.
+
+**Possible replies:**
+- **Success:** "@{username}, [extend this bounty](link) by N days. The new deadline will be **YYYY-MM-DD HH:MM UTC**. The maintainer wallet has to sign it."
+- **No write access:** "@{username} only collaborators with write access can extend a bounty."
+- **No bounty:** "There is no active bounty on this issue."
+- **Not open:** "This bounty is disputed; only an open bounty can be extended."
+- **Too far:** "That is past the contract's limit. Right now you can extend by at most N days."
+
 ## Request a review
 
 **Syntax:**
@@ -121,6 +143,7 @@ The bot replies with a summary of available commands.
 ```
 **SkillEscrow commands**
 - `/bounty <amount> [USDC|XLM] [<days>d]` fund this issue, e.g. `/bounty 50 USDC 14d` (needs write access)
+- `/bounty extend <days>d` push back the deadline of this issue's bounty (needs write access)
 - `/bounty dispute <reason>` flag a problem on a bountied issue
 - `/bounty help`
 ```
@@ -145,6 +168,7 @@ Unrecognised "EURO". Usage: /bounty <amount> [USDC|XLM] [<days>d]
 
 **SkillEscrow commands**
 - `/bounty <amount> [USDC|XLM] [<days>d]` fund this issue, e.g. `/bounty 50 USDC 14d` (needs write access)
+- `/bounty extend <days>d` push back the deadline of this issue's bounty (needs write access)
 - `/bounty dispute <reason>` flag a problem on a bountied issue
 - `/bounty help`
 ```

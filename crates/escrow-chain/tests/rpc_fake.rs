@@ -543,3 +543,55 @@ async fn a_restore_that_fails_on_chain_stops_the_release() {
     let e = Relayer::new(fake.chain(), &secret).unwrap().submit_release(4, &w.address()).await.unwrap_err();
     assert!(matches!(e, ChainError::Rejected(_)), "{e}");
 }
+
+// #319: the builder checks the new deadline against `get_config` before preparing anything.
+#[tokio::test]
+async fn extend_deadline_is_validated_against_the_contract_limits() {
+    let (_, m) = signer(1);
+    let maintainer = m.address();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let current = now + 86_400;
+    let config = map(vec![
+        ("admin", addr(&maintainer)),
+        ("relayer", addr(&maintainer)),
+        ("arbiter", addr(&maintainer)),
+        ("treasury", addr(&maintainer)),
+        ("fee_bps", ScVal::U32(300)),
+        ("grace_secs", ScVal::U64(259_200)),
+        ("min_duration_secs", ScVal::U64(86_400)),
+        ("max_duration_secs", ScVal::U64(7_776_000)),
+        ("paused", ScVal::Bool(false)),
+    ]);
+    let ScVal::Map(Some(ScMap(entries))) = bounty_value(&maintainer, "Open", None) else { panic!("a map") };
+    let mut entries = entries.to_vec();
+    for e in &mut entries {
+        if e.key == sym("deadline") {
+            e.val = ScVal::U64(current);
+        }
+    }
+    let bounty = ScVal::Map(Some(ScMap(entries.try_into().unwrap())));
+    let acct = account_entry(&maintainer, 100, 900_000_000);
+    let fake = Fake::start(move |method, params| match method {
+        "getLedgerEntries" => acct.clone(),
+        "simulateTransaction" => {
+            let e = decode_envelope(params["transaction"].as_str().unwrap());
+            match invoked(&e).function_name.to_utf8_string_lossy().as_str() {
+                "get_config" => sim_ok(Some(&config)),
+                "get_bounty" => sim_ok(Some(&bounty)),
+                _ => sim_ok(None),
+            }
+        }
+        other => panic!("unexpected {other}"),
+    })
+    .await;
+
+    let built = fake.chain().build_extend_deadline(&maintainer, 4, current + 86_400).await.unwrap();
+    let e = decode_envelope(&built.xdr);
+    assert_eq!(invoked(&e).function_name.to_utf8_string_lossy(), "extend_deadline");
+    assert_eq!(invoked(&e).args[1..], [ScVal::U64(4), ScVal::U64(current + 86_400)]);
+
+    for bad in [current, current - 1, now + 7_776_000 + 3600] {
+        let err = fake.chain().build_extend_deadline(&maintainer, 4, bad).await.unwrap_err();
+        assert_eq!(err.contract_error(), Some("InvalidDeadline"), "{bad}");
+    }
+}

@@ -501,3 +501,25 @@ async fn an_unparseable_ledger_closed_at_is_stamped_with_now_instead_of_silently
     let b = bounties::get(&pool, 4).await.unwrap().unwrap();
     assert!(b.created_at > Utc::now() - Duration::seconds(60), "the fallback stamp is the current time: {:?}", b.created_at);
 }
+
+// #317: a fee withdrawal is audited with where it happened, totalled per token, and not counted twice on replay.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn fee_withdrawals_are_audited_once_and_totalled_per_token(pool: PgPool) {
+    let w = World::new(pool.clone());
+    let treasury = addr(9);
+    let page = || vec![fees_withdrawn(TOKEN_C, &treasury, 1_500_000, 100, 1), fees_withdrawn(TOKEN_C, &treasury, 500_000, 100, 2)];
+    w.events.push_page(page(), &event_id(100, 2), 100);
+    assert_eq!(poll_once(&w.indexer()).await.unwrap().applied, 2);
+    w.events.push_page(page(), &event_id(100, 2), 100);
+    assert_eq!(poll_once(&w.indexer()).await.unwrap().applied, 0);
+
+    assert_eq!(w.db.get_fees_withdrawn(TOKEN_C).await.unwrap(), 2_000_000);
+    assert_eq!(w.db.get_fees_withdrawn("CNOTHING").await.unwrap(), 0);
+    let entries = audit::recent(&pool, 10).await.unwrap();
+    assert_eq!(entries.len(), 2);
+    let first = entries.iter().find(|e| e.data["eventId"] == event_id(100, 1)).unwrap();
+    assert_eq!((first.action.as_str(), first.target.clone()), ("fees.withdrawn", format!("token:{TOKEN_C}")));
+    assert_eq!((first.data["ledger"].as_u64(), first.data["amount"].as_str()), (Some(100), Some("1500000")));
+    assert_eq!((first.data["treasury"].as_str(), first.data["txHash"].as_str().map(str::len)), (Some(treasury.as_str()), Some(64)));
+    assert_eq!(count(&pool, &jobs_of("card.refresh")).await, 0);
+}

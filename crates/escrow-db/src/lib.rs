@@ -60,6 +60,11 @@ impl Db {
     pub async fn get_bounty_totals(&self, token: &str) -> Result<(i128, i128, i128, i128, i128), DbError> {
         bounties::get_totals_for_token(&self.pool, token).await
     }
+
+    /// Fees the treasury has withdrawn for a token, for comparing the contract balance in the solvency check.
+    pub async fn get_fees_withdrawn(&self, token: &str) -> Result<i128, DbError> {
+        audit::fees_withdrawn_total(&self.pool, token).await
+    }
 }
 
 /// Unique-constraint violation (Postgres 23505): the caller lost a race and should treat it as "already exists".

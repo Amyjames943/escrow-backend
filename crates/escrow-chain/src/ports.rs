@@ -34,6 +34,8 @@ pub trait TxBuilder: Send + Sync {
     async fn build_fund(&self, p: &FundParams) -> Result<BuiltTx, ChainError>;
     async fn build_release(&self, maintainer: &str, bounty_id: u64, winner: &str) -> Result<BuiltTx, ChainError>;
     async fn build_refund(&self, maintainer: &str, bounty_id: u64) -> Result<BuiltTx, ChainError>;
+    /// Fails with the contract's `InvalidDeadline` when `new_deadline` is outside the contract's limits.
+    async fn build_extend_deadline(&self, maintainer: &str, bounty_id: u64, new_deadline: u64) -> Result<BuiltTx, ChainError>;
     async fn build_open_dispute(&self, arbiter: &str, bounty_id: u64) -> Result<BuiltTx, ChainError>;
     async fn build_resolve(&self, arbiter: &str, bounty_id: u64, winner: Option<&str>, winner_bps: u32) -> Result<BuiltTx, ChainError>;
     /// Accepts only a signed, single-operation call to *our* contract. Returns the transaction hash.

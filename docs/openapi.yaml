@@ -342,6 +342,29 @@ paths:
         '404': { $ref: '#/components/responses/Error' }
         '409': { $ref: '#/components/responses/Error' }
         '422': { $ref: '#/components/responses/Error' }
+  /bounties/{id}/extend/build:
+    post:
+      tags: [Funding]
+      summary: Prepare the maintainer's `extend_deadline` transaction
+      description: The new deadline must be later than the current one and no more than the contract's maximum duration from now, otherwise the answer is `contract_error` with `InvalidDeadline`.
+      security: [{ sessionCookie: [], csrf: [] }]
+      parameters: [{ $ref: '#/components/parameters/BountyId' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [deadline]
+              properties:
+                deadline: { type: integer, format: int64, description: New deadline in unix seconds }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Xdr' } } } }
+        '400': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
   /admin/disputes:
     get:
       tags: [Admin]

@@ -48,6 +48,14 @@ pub struct ContractConfig {
     pub paused: bool,
 }
 
+impl ContractConfig {
+    /// The contract's `extend_deadline` rule: the new deadline is later than the current one and no more
+    /// than `max_duration_secs` from now. All values are unix seconds.
+    pub fn allows_extension(&self, current: u64, new: u64, now: u64) -> bool {
+        new > current && new <= now.saturating_add(self.max_duration_secs)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct FundParams {
     pub maintainer: String,

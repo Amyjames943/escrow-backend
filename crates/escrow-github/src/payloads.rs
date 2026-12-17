@@ -95,6 +95,17 @@ pub struct IssuesEvent {
     pub action: String,
     pub repository: RepoId,
     pub issue: IssueRef,
+    /// The label added or removed, on `labeled` / `unlabeled`.
+    #[serde(default)]
+    pub label: Option<LabelRef>,
+    /// Who did it.
+    #[serde(default)]
+    pub sender: Option<Actor>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct LabelRef {
+    pub name: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]

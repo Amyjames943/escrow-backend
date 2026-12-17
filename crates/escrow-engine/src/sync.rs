@@ -157,7 +157,10 @@ pub async fn refresh_bounty_card(d: &SyncDeps, bounty_id: i64) -> Result<CardOut
     let _ = comment_id; // silences unused warning when tracing is off
 
     if b.status().is_active() {
-        d.gh.set_bounty_label(inst, name, b.issue_number, &label_for(b.amount_i128(), &symbol)).await?;
+        // a maintainer who removed the label twice does not want it (see `dispatch::handle_issues`)
+        if !audit::exists(&d.db.pool, "label.dismissed", &format!("bounty:{}", b.id)).await? {
+            d.gh.set_bounty_label(inst, name, b.issue_number, &label_for(b.amount_i128(), &symbol)).await?;
+        }
     } else {
         d.gh.remove_bounty_label(inst, name, b.issue_number).await?;
     }

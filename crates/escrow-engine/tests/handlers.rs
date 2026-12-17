@@ -734,3 +734,70 @@ async fn unknown_events_are_ignored_and_malformed_payloads_are_permanent_errors(
     assert!(matches!(e, EngineError::Payload(_)) && !e.is_transient(), "retrying a bad payload cannot help");
     let _ = users::get(&pool, "x").await;
 }
+
+// ---------------- /bounty extend ----------------
+
+/// An open bounty 3 on issue 3 whose on-chain deadline is `days_left` days away.
+async fn extendable(w: &World, days_left: i64) -> u64 {
+    fund_bounty(w, 3, 3).await;
+    let deadline = u64::try_from((Utc::now() + Duration::days(days_left)).timestamp()).unwrap();
+    w.chain.put(3, seed::MAINTAINER_WALLET, BountyStatus::Open, true, None);
+    w.chain.bounties.lock().unwrap().get_mut(&3).unwrap().deadline = deadline;
+    deadline
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn extend_replies_with_a_link_and_the_new_date(pool: PgPool) {
+    let w = world(pool).await;
+    let deadline = extendable(&w, 10).await;
+    assert_eq!(run(&w, "issue_comment", &say("/bounty extend 7d", "alice")).await.unwrap(), "extend-link");
+    let new = deadline + 7 * 86_400;
+    let date = chrono::DateTime::from_timestamp(i64::try_from(new).unwrap(), 0).unwrap().format("%Y-%m-%d %H:%M UTC").to_string();
+    let body = &w.gh.bodies()[0];
+    assert!(body.contains(&format!("https://app.example/b/3?extend={new}")) && body.contains(&date), "{body}");
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn extend_is_limited_to_writers_open_bounties_and_the_contract_maximum(pool: PgPool) {
+    let w = world(pool).await;
+    assert_eq!(run(&w, "issue_comment", &say("/bounty extend 7d", "alice")).await.unwrap(), "rejected:no-bounty");
+    extendable(&w, 10).await;
+    assert_eq!(run(&w, "issue_comment", &say("/bounty extend 7d", "carol")).await.unwrap(), "denied");
+    // the fake contract allows 90 days from now
+    assert_eq!(run(&w, "issue_comment", &say("/bounty extend 81d", "alice")).await.unwrap(), "rejected:duration");
+    assert!(w.gh.bodies().last().unwrap().contains("at most 80 days"));
+    w.chain.set_status(3, BountyStatus::Disputed);
+    assert_eq!(run(&w, "issue_comment", &say("/bounty extend 7d", "alice")).await.unwrap(), "rejected:inactive");
+}
+
+// ---------------- removed bounty labels ----------------
+
+fn unlabeled(label: &str, sender_type: &str) -> Value {
+    json!({
+        "action": "unlabeled",
+        "repository": { "id": seed::REPO_ID, "full_name": seed::REPO },
+        "issue": { "number": 3, "state": "open" },
+        "label": { "name": label },
+        "sender": { "id": 500, "login": "maint", "type": sender_type }
+    })
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_removed_bounty_label_is_restored_once(pool: PgPool) {
+    let w = world(pool.clone()).await;
+    fund_bounty(&w, 3, 3).await;
+    for (label, sender) in [("bug", "User"), ("bounty: 5.00 USDC", "Bot")] {
+        assert_eq!(run(&w, "issues", &unlabeled(label, sender)).await.unwrap(), "ignored");
+    }
+    let removed = unlabeled("bounty: 5.00 USDC", "User");
+    assert_eq!(run(&w, "issues", &removed).await.unwrap(), "issues.unlabeled:1");
+    escrow_engine::sync::refresh_bounty_card(&w.sync(), 3).await.unwrap();
+    assert_eq!(w.gh.with(|s| s.labels.len()), 1);
+
+    // removed a second time: left off, also by later card refreshes
+    assert_eq!(run(&w, "issues", &removed).await.unwrap(), "issues.unlabeled:0");
+    assert!(audit::exists(&pool, "label.dismissed", "bounty:3").await.unwrap());
+    w.gh.with(|s| s.labels.clear());
+    escrow_engine::sync::refresh_bounty_card(&w.sync(), 3).await.unwrap();
+    assert!(w.gh.with(|s| s.labels.is_empty()));
+}

@@ -1803,3 +1803,28 @@ async fn large_bodies_are_refused(pool: PgPool) {
     assert!(r.status == StatusCode::PAYLOAD_TOO_LARGE || r.status == StatusCode::BAD_REQUEST, "{}", r.status);
     let _ = (bounties::get(&e.db.pool, 1).await, Duration::seconds(1));
 }
+
+// #319: only the maintainer wallet gets an `extend_deadline` transaction, and a bad date reads well.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn the_maintainer_can_ask_to_extend_the_deadline(pool: PgPool) {
+    let e = env(pool.clone(), true, vec![]);
+    fund(&e, 4, 3).await;
+    let maintainer = signed_in(&e, 500, "maint", Some(seed::MAINTAINER_WALLET), false).await;
+    let other = signed_in(&e, 501, "other", Some("GOTHERWALLET"), false).await;
+    let uri = "/bounties/4/extend/build";
+    let body = Some(json!({ "deadline": 1_900_000_000u64 }));
+
+    let denied = call(&e.app, Method::POST, uri, &other.hdrs(true), body.clone()).await;
+    assert_eq!((denied.status, denied.body["error"]["code"].clone()), (StatusCode::FORBIDDEN, json!("not_maintainer")));
+    let missing = call(&e.app, Method::POST, uri, &maintainer.hdrs(true), Some(json!({}))).await;
+    assert_eq!(missing.status, StatusCode::BAD_REQUEST);
+
+    let ok = call(&e.app, Method::POST, uri, &maintainer.hdrs(true), body.clone()).await;
+    let expected = format!("XDR[extend_deadline:{}:4:1900000000]", seed::MAINTAINER_WALLET);
+    assert_eq!((ok.status, ok.body["xdr"].as_str()), (StatusCode::OK, Some(expected.as_str())));
+    assert_valid_until(&ok.body, e.txb.valid_until);
+
+    *e.txb.fail_with.lock().unwrap() = Some(escrow_chain::ChainError::Simulation("HostError: Error(Contract, #8)".into()));
+    let bad = call(&e.app, Method::POST, uri, &maintainer.hdrs(true), body).await;
+    assert_eq!((bad.status, bad.body["error"]["contractError"].clone()), (StatusCode::UNPROCESSABLE_ENTITY, json!("InvalidDeadline")));
+}

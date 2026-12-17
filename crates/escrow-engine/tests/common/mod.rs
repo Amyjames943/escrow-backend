@@ -123,6 +123,11 @@ pub fn resolved(id: u64, winner: Option<&str>, ledger: u32, n: u32) -> RawEvent 
         n,
     )
 }
+pub fn fees_withdrawn(token: &str, treasury: &str, amount: i128, ledger: u32, n: u32) -> RawEvent {
+    let mut e = raw("fees_withdrawn", 0, map(vec![("treasury", a(treasury)), ("amount", i128v(amount))]), ledger, n);
+    e.topics_b64[2] = b64(&a(token));
+    e
+}
 pub fn paused_event(ledger: u32, n: u32) -> RawEvent {
     let mut e = raw("paused", 0, map(vec![]), ledger, n);
     e.topics_b64.truncate(2);
@@ -175,6 +180,7 @@ impl World {
         CommandDeps {
             db: self.db.clone(),
             gh: self.gh.clone(),
+            chain: self.chain.clone(),
             web_url: "https://app.example".into(),
             tokens: TokenTable { usdc: Some(TOKEN_USDC.into()), xlm: Some(TOKEN_XLM.into()), min: 10_000_000, max: 5_000_000_000 },
             min_days: 1,

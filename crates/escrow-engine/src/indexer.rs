@@ -58,8 +58,13 @@ pub struct EventMeta<'a> {
 /// enqueues follow-up work only for `Applied`. A malformed tracked event is a decode error: the page
 /// aborts and nothing is indexed, never something made up.
 pub async fn apply_event(conn: &mut PgConnection, ev: &ChainEvent, meta: &EventMeta<'_>) -> Result<Outcome, EngineError> {
-    let id = i64::try_from(ev.bounty_id()).map_err(|_| {
-        EngineError::Chain(ChainError::Decode(format!("event {}: bounty id {} is out of range", meta.event_id, ev.bounty_id())))
+    // treasury events belong to no bounty: they only go to the audit log
+    if let ChainEvent::FeesWithdrawn { token, treasury, amount } = ev {
+        return record_fee_withdrawal(conn, token, treasury, *amount, meta).await;
+    }
+    let bounty_id = ev.bounty_id().unwrap_or_default();
+    let id = i64::try_from(bounty_id).map_err(|_| {
+        EngineError::Chain(ChainError::Decode(format!("event {}: bounty id {bounty_id} is out of range", meta.event_id)))
     })?;
     if let ChainEvent::Funded { repo_id, issue, token, amount, fee_bps, deadline, relayer_allowed, maintainer, .. } = ev {
         let repo_id = i64::try_from(*repo_id).map_err(|_| {
@@ -71,7 +76,7 @@ pub async fn apply_event(conn: &mut PgConnection, ev: &ChainEvent, meta: &EventM
             untracked::store_untracked_funded(
                 &mut *conn,
                 meta.event_id,
-                ev.bounty_id(),
+                bounty_id,
                 u64::try_from(repo_id).unwrap_or(0),
                 *issue,
                 maintainer,
@@ -194,8 +199,37 @@ pub async fn apply_event(conn: &mut PgConnection, ev: &ChainEvent, meta: &EventM
             disputes::mark_resolved(&mut *conn, id).await?;
             disputes::promote_pending_resolutions_for_bounty(&mut *conn, id).await?;
         }
-        ChainEvent::Funded { .. } => unreachable!("handled above"),
+        ChainEvent::Funded { .. } | ChainEvent::FeesWithdrawn { .. } => unreachable!("handled above"),
     }
+    Ok(Outcome::Applied)
+}
+
+async fn record_fee_withdrawal(
+    conn: &mut PgConnection,
+    token: &str,
+    treasury: &str,
+    amount: i128,
+    meta: &EventMeta<'_>,
+) -> Result<Outcome, EngineError> {
+    if audit::fee_withdrawal_recorded(&mut *conn, meta.event_id).await? {
+        return Ok(Outcome::Stale);
+    }
+    audit::log(
+        &mut *conn,
+        "indexer",
+        audit::FEES_WITHDRAWN,
+        &format!("token:{token}"),
+        &json!({
+            "eventId": meta.event_id,
+            "ledger": meta.ledger,
+            "txHash": meta.tx_hash,
+            "token": token,
+            "treasury": treasury,
+            // a string: the amount is an i128 and JSON numbers would lose precision
+            "amount": amount.to_string(),
+        }),
+    )
+    .await?;
     Ok(Outcome::Applied)
 }
 
@@ -262,7 +296,9 @@ pub async fn poll_once(d: &IndexerDeps) -> Result<PollReport, EngineError> {
             match apply_event(&mut tx, &ev, &meta).await? {
                 Outcome::Applied => {
                     report.applied += 1;
-                    let bid = i64::try_from(ev.bounty_id()).unwrap_or(0);
+                    // a fee withdrawal has no card, payout or dispute to follow up
+                    let Some(bounty_id) = ev.bounty_id() else { continue };
+                    let bid = i64::try_from(bounty_id).unwrap_or(0);
                     jobs::enqueue_card_refresh(&mut *tx, bid).await?;
                     if matches!(ev, ChainEvent::Released { .. }) {
                         jobs::enqueue_payout_announcement(&mut *tx, bid).await?;
@@ -279,8 +315,9 @@ pub async fn poll_once(d: &IndexerDeps) -> Result<PollReport, EngineError> {
                 }
                 Outcome::Anomaly => {
                     report.anomalies += 1;
+                    let bounty_id = ev.bounty_id().unwrap_or_default();
                     // Fetch the stored status for the audit log
-                    let stored_status = bounties::get(&mut *tx, i64::try_from(ev.bounty_id()).unwrap_or(0))
+                    let stored_status = bounties::get(&mut *tx, i64::try_from(bounty_id).unwrap_or(0))
                         .await?
                         .map(|b| b.status().to_string())
                         .unwrap_or_else(|| "UNKNOWN".to_string());
@@ -289,11 +326,11 @@ pub async fn poll_once(d: &IndexerDeps) -> Result<PollReport, EngineError> {
                         &mut *tx,
                         "indexer",
                         "anomaly_detected",
-                        &format!("bounty:{}", ev.bounty_id()),
+                        &format!("bounty:{bounty_id}"),
                         &json!({
                             "eventId": raw.id,
                             "kind": ev.kind(),
-                            "bountyId": ev.bounty_id(),
+                            "bountyId": bounty_id,
                             "storedStatus": stored_status,
                         }),
                     )

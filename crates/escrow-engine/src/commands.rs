@@ -2,7 +2,9 @@
 
 use crate::{error::EngineError, ports::ReviewScheduler};
 use chrono::{DateTime, Duration, Utc};
+use escrow_chain::ChainReader;
 use escrow_core::{
+    BountyStatus,
     amounts::display,
     command::{Command, TokenSymbol, parse_command},
     security::random_b64url,
@@ -33,6 +35,8 @@ impl TokenTable {
 pub struct CommandDeps {
     pub db: Db,
     pub gh: Arc<dyn GithubApi>,
+    /// read for the live deadline and the contract's limits
+    pub chain: Arc<dyn ChainReader>,
     pub web_url: String,
     pub tokens: TokenTable,
     pub min_days: u32,
@@ -45,9 +49,11 @@ pub struct CommandDeps {
 /// Longest dispute reason kept, in characters; anything beyond it is dropped (and the user is told).
 pub const MAX_DISPUTE_REASON_CHARS: usize = 2000;
 
+const DAY_SECS: u64 = 86_400;
 const WRITERS: [&str; 3] = ["admin", "maintain", "write"];
 const HELP: &str = "**SkillEscrow commands**\n\
 - `/bounty <amount> [USDC|XLM] [<days>d]` fund this issue, e.g. `/bounty 50 USDC 14d` (needs write access)\n\
+- `/bounty extend <days>d` push back the deadline of this issue's bounty (needs write access)\n\
 - `/bounty dispute <reason>` flag a problem on a bountied issue\n\
 - `/bounty review` request an AI review of a PR (PRs only, needs write access)\n\
 - `/bounty help`";
@@ -100,6 +106,51 @@ pub async fn handle_issue_comment(d: &CommandDeps, ev: &IssueCommentEvent) -> Re
             reviews.schedule(pr.id, std::time::Duration::ZERO, true).await.map_err(EngineError::Other)?;
             reply("Re-review queued. The review comment on this PR will be updated shortly.".into()).await?;
             Ok("review-requested".into())
+        }
+        Command::Extend { days } => {
+            if ev.issue.pull_request.is_some() {
+                reply("Deadlines are extended from the bounty's issue, not a pull request.".into()).await?;
+                return Ok("rejected:pr".into());
+            }
+            let Some(b) = bounties::find_active_for_issue(&d.db.pool, ev.repository.id, number).await? else {
+                reply("There is no active bounty on this issue.".into()).await?;
+                return Ok("rejected:no-bounty".into());
+            };
+            if !WRITERS.contains(&d.gh.get_permission(inst, repo, login).await?.as_str()) {
+                reply(format!("@{login} only collaborators with write access can extend a bounty.")).await?;
+                return Ok("denied".into());
+            }
+            // the chain, not the database, has the current status and deadline
+            let live = d.chain.get_bounty(u64::try_from(b.id).unwrap_or(0)).await?;
+            if live.status != BountyStatus::Open {
+                reply(format!("This bounty is {}; only an open bounty can be extended.", live.status.to_string().to_lowercase())).await?;
+                return Ok("rejected:inactive".into());
+            }
+            let config = d.chain.get_config().await?;
+            let now = u64::try_from((d.now)().timestamp()).unwrap_or(0);
+            let deadline = live.deadline.saturating_add(u64::from(days) * DAY_SECS);
+            if !config.allows_extension(live.deadline, deadline, now) {
+                let most = now.saturating_add(config.max_duration_secs).saturating_sub(live.deadline) / DAY_SECS;
+                reply(if most == 0 {
+                    "The deadline is already as far out as the contract allows. Try again in a few days.".into()
+                } else {
+                    format!("That is past the contract's limit. Right now you can extend by at most {most} days.")
+                })
+                .await?;
+                return Ok("rejected:duration".into());
+            }
+            let date = i64::try_from(deadline)
+                .ok()
+                .and_then(|t| DateTime::<Utc>::from_timestamp(t, 0))
+                .ok_or_else(|| EngineError::Other(format!("deadline {deadline} is out of range")))?;
+            reply(format!(
+                "@{login}, [extend this bounty]({}/b/{}?extend={deadline}) by {days} days. The new deadline will be **{}**. The maintainer wallet has to sign it.",
+                d.web_url,
+                b.id,
+                date.format("%Y-%m-%d %H:%M UTC")
+            ))
+            .await?;
+            Ok("extend-link".into())
         }
         Command::Dispute { reason } => {
             let Some(b) = bounties::latest_for_issue(&d.db.pool, ev.repository.id, number).await? else {

@@ -123,6 +123,7 @@ async fn handle_repository(pool: &sqlx::PgPool, p: &RepositoryEvent) -> Result<S
 /// * `closed` / `reopened` refresh the bounty card so it reflects the issue's new state.
 /// * `transferred` / `deleted` orphan an active bounty (its issue moved or vanished); record an operator
 ///   alert so `collect_alerts` keeps surfacing it until someone acts.
+/// * `unlabeled` restores a removed `bounty:` label once; a second removal is respected.
 async fn handle_issues(pool: &sqlx::PgPool, p: &IssuesEvent) -> Result<String, EngineError> {
     let repo_id = p.repository.id;
     let number = p.issue.number;
@@ -143,6 +144,28 @@ async fn handle_issues(pool: &sqlx::PgPool, p: &IssuesEvent) -> Result<String, E
                 jobs::enqueue_card_refresh(pool, b.id).await?;
             }
             Ok(format!("issues.{}:{}", p.action, live.len()))
+        }
+        "unlabeled" => {
+            let managed = p.label.as_ref().is_some_and(|l| l.name.starts_with("bounty:"));
+            // our own card refresh removes the old label when the amount changes: never react to a bot
+            let by_bot = p.sender.as_ref().is_some_and(|s| s.kind == "Bot");
+            if !managed || by_bot {
+                return Ok("ignored".into());
+            }
+            let mut restored = 0;
+            for b in &bounties::active_for_issues(pool, repo_id, &[number]).await? {
+                let target = format!("bounty:{}", b.id);
+                if !audit::exists(pool, "label.restored", &target).await? {
+                    // the card refresh sets the label for an active bounty
+                    jobs::enqueue_card_refresh(pool, b.id).await?;
+                    audit::log(pool, "github", "label.restored", &target, &serde_json::json!({ "issue": number })).await?;
+                    restored += 1;
+                } else if !audit::exists(pool, "label.dismissed", &target).await? {
+                    // removed again: they mean it, so later card refreshes leave it off too
+                    audit::log(pool, "github", "label.dismissed", &target, &serde_json::json!({ "issue": number })).await?;
+                }
+            }
+            Ok(format!("issues.unlabeled:{restored}"))
         }
         "transferred" | "deleted" => {
             let live = bounties::active_for_issues(pool, repo_id, &[number]).await?;

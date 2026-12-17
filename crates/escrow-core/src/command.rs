@@ -22,6 +22,7 @@ impl TokenSymbol {
 pub enum Command {
     Fund { amount: i128, token: TokenSymbol, days: u32 },
     Dispute { reason: String },
+    Extend { days: u32 },
     Review,
     Help,
     Error(String),
@@ -29,6 +30,13 @@ pub enum Command {
 
 pub const DEFAULT_DAYS: u32 = 14;
 pub const USAGE: &str = "Usage: /bounty <amount> [USDC|XLM] [<days>d]";
+pub const EXTEND_USAGE: &str = "Usage: /bounty extend <days>d";
+
+/// `<1-3 digits>d`, in either case.
+fn parse_days(s: &str) -> Option<u32> {
+    let n = s.strip_suffix(['d', 'D'])?;
+    ((1..=3).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit())).then(|| n.parse().ok()).flatten()
+}
 
 /// Returns `None` if the comment is not a `/bounty` command at all.
 pub fn parse_command(body: &str) -> Option<Command> {
@@ -54,6 +62,17 @@ pub fn parse_command(body: &str) -> Option<Command> {
             Command::Dispute { reason: reason.to_string() }
         });
     }
+    if head == "extend" {
+        let days = match &rest[1..] {
+            [p] => parse_days(p),
+            _ => None,
+        };
+        return Some(match days {
+            Some(0) => Command::Error("Duration must be at least 1 day.".into()),
+            Some(days) => Command::Extend { days },
+            None => Command::Error(EXTEND_USAGE.into()),
+        });
+    }
     let amount = match to_base_units(rest[0]) {
         Ok(a) => a,
         Err(_) => return Some(Command::Error(format!("Invalid amount \"{}\".", rest[0]))),
@@ -69,8 +88,8 @@ pub fn parse_command(body: &str) -> Option<Command> {
             token = TokenSymbol::Usdc;
         } else if up == "XLM" {
             token = TokenSymbol::Xlm;
-        } else if let Some(n) = up.strip_suffix('D').filter(|n| (1..=3).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit())) {
-            days = n.parse().unwrap_or(0);
+        } else if let Some(n) = parse_days(p) {
+            days = n;
         } else {
             return Some(Command::Error(format!("Unrecognised \"{p}\". {USAGE}")));
         }
@@ -125,6 +144,23 @@ mod tests {
             Some(Command::Dispute { reason: "the PR was never reviewed".into() })
         );
         assert!(matches!(parse_command("/bounty dispute"), Some(Command::Error(_))));
+    }
+
+    #[test]
+    fn extend_takes_exactly_one_duration() {
+        assert_eq!(parse_command("/bounty extend 7d"), Some(Command::Extend { days: 7 }));
+        assert_eq!(parse_command("/Bounty EXTEND 30D"), Some(Command::Extend { days: 30 }));
+        for bad in [
+            "/bounty extend",
+            "/bounty extend 7",
+            "/bounty extend d",
+            "/bounty extend -1d",
+            "/bounty extend 1000d",
+            "/bounty extend 7d now",
+        ] {
+            assert!(matches!(parse_command(bad), Some(Command::Error(m)) if m.contains("extend <days>d")), "{bad}");
+        }
+        assert!(matches!(parse_command("/bounty extend 0d"), Some(Command::Error(m)) if m.contains("at least 1 day")));
     }
 
     #[test]

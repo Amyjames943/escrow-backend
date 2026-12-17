@@ -167,6 +167,7 @@ impl Runtime {
             commands: CommandDeps {
                 db: self.db.clone(),
                 gh: self.gh.clone(),
+                chain: Arc::new(self.chain.clone()) as Arc<dyn ChainReader>,
                 web_url: self.cfg.web_public_url.clone(),
                 tokens: TokenTable {
                     usdc: Some(self.cfg.token_usdc.clone()),

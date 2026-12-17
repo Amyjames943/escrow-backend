@@ -93,6 +93,30 @@ pub async fn build_fund(
 }
 
 #[derive(Deserialize)]
+pub struct ExtendBody {
+    /// the new deadline, unix seconds
+    deadline: u64,
+}
+
+pub async fn build_extend(
+    State(s): State<AppState>,
+    Extension(ip): Extension<ClientIp>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    ApiJson(body): ApiJson<ExtendBody>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let b = maintainer_bounty(&s, &headers, &ip, &id).await?;
+    require_open_on_chain(&s, b.id).await?;
+    let built = s
+        .txb
+        .build_extend_deadline(&b.maintainer, u64::try_from(b.id).unwrap_or(0), body.deadline)
+        .await
+        // show the contract's friendly message (`InvalidDeadline` and the like), as `/tx/submit` does
+        .map_err(|e| e.contract_error().map_or_else(|| ApiError::from_chain(&e), ApiError::contract_rejected))?;
+    Ok(Json(prepared_tx(built, None)?))
+}
+
+#[derive(Deserialize)]
 pub struct SubmitBody {
     xdr: String,
     address: Option<String>,

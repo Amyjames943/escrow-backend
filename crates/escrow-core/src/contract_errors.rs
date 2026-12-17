@@ -12,7 +12,7 @@ pub const CONTRACT_ERRORS: [(u32, &str, &str); 26] = [
     (5, "TokenNotAllowed", "This token is not accepted for bounties."),
     (6, "AmountTooSmall", "The amount is below the minimum allowed for this token."),
     (7, "AmountTooLarge", "The amount is above the maximum allowed for this token."),
-    (8, "InvalidDeadline", "The deadline is not valid. Choose a date further in the future."),
+    (8, "InvalidDeadline", "The deadline is not valid. Choose a later date that is still within the maximum duration."),
     (9, "IssueAlreadyFunded", "This issue already has a bounty."),
     (10, "BountyNotFound", "No bounty was found for this issue."),
     (11, "InvalidStatus", "The bounty is not in a state that allows this action."),
