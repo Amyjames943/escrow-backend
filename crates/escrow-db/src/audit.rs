@@ -94,13 +94,12 @@ pub async fn fee_withdrawal_recorded<'e>(ex: impl PgExecutor<'e>, event_id: &str
 /// Running total of fees withdrawn for one token, in base units. The contract balance is lower than the
 /// bounty totals suggest by exactly this much.
 pub async fn fees_withdrawn_total<'e>(ex: impl PgExecutor<'e>, token: &str) -> Result<i128, sqlx::Error> {
-    let total: String = sqlx::query_scalar(
-        "SELECT COALESCE(SUM((data->>'amount')::numeric), 0)::text FROM audit_log WHERE action = $1 AND target = $2",
-    )
-    .bind(FEES_WITHDRAWN)
-    .bind(format!("token:{token}"))
-    .fetch_one(ex)
-    .await?;
+    let total: String =
+        sqlx::query_scalar("SELECT COALESCE(SUM((data->>'amount')::numeric), 0)::text FROM audit_log WHERE action = $1 AND target = $2")
+            .bind(FEES_WITHDRAWN)
+            .bind(format!("token:{token}"))
+            .fetch_one(ex)
+            .await?;
     total.parse().map_err(|e: std::num::ParseIntError| sqlx::Error::Decode(Box::new(e)))
 }
 
