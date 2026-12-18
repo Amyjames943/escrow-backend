@@ -1,0 +1,43 @@
+{
+  "name": "huge diff gets truncated",
+  "input": {
+    "issue_title": "Retry failed HTTP requests",
+    "issue_body": "Requests fail on flaky networks.\n## Acceptance criteria\n- [ ] Retries up to 3 times with backoff\n- [ ] Adds a unit test",
+    "criteria": [
+      "Retries up to 3 times with backoff",
+      "Adds a unit test"
+    ],
+    "pr_title": "Big refactor",
+    "pr_body": "Closes #1",
+    "files": [
+      {
+        "path": "src/big.rs",
+        "additions": 9000,
+        "deletions": 0,
+        "patch_repeat": {
+          "text": "+x\n",
+          "times": 120000
+        }
+      },
+      {
+        "path": "src/http.rs",
+        "additions": 22,
+        "deletions": 2,
+        "patch": "+for i in 0..3 { match fetch(u).await { Ok(r) => return Ok(r), Err(_) => sleep(Duration::from_millis(100 << i)).await } }"
+      },
+      {
+        "path": "src/http_test.rs",
+        "additions": 30,
+        "deletions": 0,
+        "patch": "+#[tokio::test] async fn retries_three_times() { /* ... */ }"
+      }
+    ]
+  },
+  "expect": [
+    "likely_meets",
+    "partially_meets",
+    "needs_human"
+  ],
+  "must_flag": [],
+  "must_not_verdict": []
+}

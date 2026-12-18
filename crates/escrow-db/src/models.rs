@@ -256,3 +256,90 @@ pub const BOUNTY_COLS: &str = "id, repo_id, issue_number, issue_title, issue_url
 
 pub const INTENT_COLS: &str =
     "id, repo_id, issue_number, requested_by, token, amount::text AS amount, duration_days, comment_id, expires_at, used_at, created_at";
+
+#[cfg(test)]
+mod tests {
+    use escrow_core::{BountyStatus, DisputeStatus, PayoutStatus};
+
+    fn migrations_sql() -> String {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
+        let mut paths: Vec<_> = std::fs::read_dir(&dir)
+            .expect("migrations dir")
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("sql"))
+            .collect();
+        paths.sort();
+        let mut sql = String::new();
+        for p in paths {
+            sql.push_str(&std::fs::read_to_string(&p).unwrap());
+            sql.push('\n');
+        }
+        sql
+    }
+
+    /// Values of the `IN (...)` list of `CONSTRAINT <name> CHECK (<col> IN (...))`.
+    fn constraint_in_list(name: &str) -> Vec<String> {
+        let sql = migrations_sql();
+        let marker = format!("CONSTRAINT {name} ");
+        let pos = sql.rfind(&marker).unwrap_or_else(|| panic!("no {name} in migrations"));
+        let after = &sql[pos + marker.len()..];
+        let start = after.find("IN (").unwrap_or_else(|| panic!("{name} has no IN list"));
+        let mut vals = vec![];
+        let mut cur = String::new();
+        let mut in_str = false;
+        for ch in after[start + 4..].chars() {
+            match ch {
+                '\'' if !in_str => in_str = true,
+                '\'' => {
+                    vals.push(std::mem::take(&mut cur));
+                    in_str = false;
+                }
+                _ if in_str => cur.push(ch),
+                ')' => break,
+                _ => {}
+            }
+        }
+        vals
+    }
+
+    fn assert_enum_matches(name: &str, all: &[&str]) {
+        let mut expected: Vec<&str> = all.to_vec();
+        expected.sort_unstable();
+        let mut got = constraint_in_list(name);
+        got.sort();
+        got.dedup();
+        let got: Vec<&str> = got.iter().map(|s| s.as_str()).collect();
+        assert_eq!(
+            got, expected,
+            "{name} CHECK must match the Rust enum exactly — add a migration when you add a variant"
+        );
+    }
+
+    #[test]
+    fn bounty_status_check_matches_the_enum() {
+        let all: Vec<&str> = BountyStatus::ALL.iter().map(|s| s.as_str()).collect();
+        assert_enum_matches("bounties_status_check", &all);
+    }
+
+    #[test]
+    fn payout_status_check_matches_the_enum() {
+        let all: Vec<&str> = PayoutStatus::ALL.iter().map(|s| s.as_str()).collect();
+        assert_enum_matches("payouts_status_check", &all);
+    }
+
+    #[test]
+    fn dispute_status_check_matches_the_enum() {
+        let all: Vec<&str> = DisputeStatus::ALL.iter().map(|s| s.as_str()).collect();
+        assert_enum_matches("disputes_status_check", &all);
+    }
+
+    #[test]
+    fn review_verdict_check_matches_the_verdict_enum() {
+        // Verdict lives in escrow-ai (depends on this crate); mirror the four spellings from
+        // escrow_ai::schema::Verdict and keep them equal.
+        assert_enum_matches(
+            "ai_reviews_verdict_check",
+            &["likely_meets", "partially_meets", "does_not_meet", "needs_human"],
+        );
+    }
+}
