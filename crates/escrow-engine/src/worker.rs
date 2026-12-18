@@ -63,12 +63,20 @@ fn payload_i64(job: &Job, key: &str) -> Result<i64, EngineError> {
     job.payload.get(key).and_then(|v| v.as_i64()).ok_or_else(|| EngineError::Payload(format!("job {} has no `{key}`", job.id)))
 }
 
+fn payload_str<'a>(job: &'a Job, key: &str) -> Result<&'a str, EngineError> {
+    job.payload
+        .get(key)
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| EngineError::Payload(format!("job {} has no `{key}`", job.id)))
+}
+
 /// Runs one job. The returned label is for logs.
 pub async fn handle_job(w: &WorkerDeps, job: &Job) -> Result<String, EngineError> {
     match job.kind.as_str() {
         kinds::WEBHOOK => {
-            let id = job.payload.get("id").and_then(|v| v.as_str()).unwrap_or_default().to_string();
-            let event = job.payload.get("event").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+            let id = payload_str(job, "id")?.to_string();
+            let event = payload_str(job, "event")?.to_string();
             let payload = job.payload.get("payload").cloned().unwrap_or_default();
             match dispatch_webhook(&w.dispatch, &event, &payload).await {
                 Ok(label) => {

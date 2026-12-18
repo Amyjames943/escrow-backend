@@ -625,6 +625,24 @@ async fn a_job_that_can_never_succeed_is_parked_dead_with_its_reason_and_the_del
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]
+async fn webhook_job_with_missing_id_or_event_is_buried_dead(pool: PgPool) {
+    let w = world(pool.clone()).await;
+    jobs::enqueue(&pool, kinds::WEBHOOK, &json!({ "event": "ping" }), Utc::now(), 3, None).await.unwrap();
+    jobs::enqueue(&pool, kinds::WEBHOOK, &json!({ "id": "d-no-event", "event": 123 }), Utc::now(), 3, None).await.unwrap();
+    let stop = CancellationToken::new();
+    let q = tokio::spawn(run_queue(worker(&w, None), stop.clone(), 1, std::time::Duration::from_millis(10)));
+    until(|| async { status_of(&pool, "webhook").await == ["dead", "dead"] }).await;
+    stop.cancel();
+    q.await.unwrap();
+    let errors: Vec<(Option<String>, i32)> =
+        sqlx::query_as("SELECT last_error, attempts FROM jobs WHERE kind = 'webhook' ORDER BY id").fetch_all(&pool).await.unwrap();
+    assert_eq!(errors.len(), 2);
+    assert!(errors[0].0.as_deref().unwrap_or_default().contains("`id`"));
+    assert!(errors[1].0.as_deref().unwrap_or_default().contains("`event`"));
+    assert!(errors.iter().all(|(_, attempts)| *attempts == 1));
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
 async fn many_jobs_across_several_workers_each_run_exactly_once(pool: PgPool) {
     let w = world(pool.clone()).await;
     for n in 0..25 {
