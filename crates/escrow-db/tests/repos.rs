@@ -300,14 +300,14 @@ async fn payout_transitions_are_guarded(pool: PgPool) {
     payouts::mark_submitted(&pool, &p.id, "hash1").await.unwrap();
     let s = payouts::get(&pool, &p.id).await.unwrap().unwrap();
     assert_eq!((s.status.as_str(), s.tx_hash.as_deref(), s.attempts), ("SUBMITTED", Some("hash1"), 1));
-    assert_eq!(payouts::due(&pool, 10).await.unwrap().len(), 1);
+    assert_eq!(payouts::due(&pool, Utc::now(), 10).await.unwrap().len(), 1);
 
     // the chain says it landed (maybe via another path): payout is confirmed with the chain's hash
     assert_eq!(payouts::confirm_from_chain(&pool, 4, "chainhash", "GWIN").await.unwrap(), 1);
     let c = payouts::get(&pool, &p.id).await.unwrap().unwrap();
     assert_eq!((c.status.as_str(), c.tx_hash.as_deref()), ("CONFIRMED", Some("chainhash")));
     assert_eq!(payouts::confirm_from_chain(&pool, 4, "again", "GWIN").await.unwrap(), 0, "confirming twice changes nothing");
-    assert!(payouts::due(&pool, 10).await.unwrap().is_empty());
+    assert!(payouts::due(&pool, Utc::now(), 10).await.unwrap().is_empty());
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]

@@ -173,6 +173,8 @@ pub struct Payout {
     /// Non-null once the "payout needs attention" PR comment has been posted for this payout
     /// (#107). Set via `payouts::claim_failure_notice`, which guarantees exactly one claim per row.
     pub failure_notified_at: Option<DateTime<Utc>>,
+    /// When the relayer may next attempt this payout; `NULL` means eligible immediately.
+    pub next_attempt_at: Option<DateTime<Utc>>,
 }
 
 impl Payout {

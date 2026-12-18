@@ -15,7 +15,7 @@ pub mod loop_;
 pub mod payout;
 pub mod ports;
 
-pub use loop_::{RetryTable, backoff, relayer_pass, run_relayer};
+pub use loop_::{backoff, relayer_pass, run_relayer};
 pub use payout::{
     Advance, MAX_ATTEMPTS, MergeOutcome, PayoutDeps, RelayResult, advance, on_merge, on_wallet_linked, relay_release,
     sweep_pending_wallets,
