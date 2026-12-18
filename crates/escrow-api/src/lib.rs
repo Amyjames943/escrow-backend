@@ -31,6 +31,19 @@ use metrics::Metrics;
 use request_id::middleware as request_id_middleware;
 use routes::{admin, auth, funding, public, subscriptions, webhook};
 pub use state::{ApiConfig, AppState};
+
+/// Crate version, git commit and build time (unix seconds), baked in by `build.rs` (#406).
+pub mod build_info {
+    pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+    pub const COMMIT: &str = env!("ESCROW_GIT_COMMIT");
+    pub const BUILT_EPOCH: &str = env!("ESCROW_BUILD_EPOCH");
+
+    /// Build time as RFC 3339 UTC, or `None` if the build script could not read a clock.
+    pub fn built_at() -> Option<String> {
+        let secs: i64 = BUILT_EPOCH.parse().ok().filter(|s| *s > 0)?;
+        chrono::DateTime::from_timestamp(secs, 0).map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+    }
+}
 use std::{net::SocketAddr, time::Instant};
 use tower_http::{cors::CorsLayer, request_id::RequestId, set_header::SetResponseHeaderLayer, trace::TraceLayer};
 
@@ -82,6 +95,7 @@ pub fn router(state: AppState) -> Router {
 
     let mut app = Router::new()
         .route("/health", get(public::health))
+        .route("/version", get(public::version))
         .route("/metrics", get(public::metrics))
         .route("/config", get(public::config))
         .route("/stats", get(public::stats))

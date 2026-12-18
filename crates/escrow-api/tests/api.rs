@@ -357,6 +357,12 @@ async fn a_bounty_detail_includes_prs_reviews_and_payouts(pool: PgPool) {
     );
     assert_eq!(r.body["prs"][0]["reviews"][0]["score"], 90);
     assert_eq!(r.body["payouts"][0]["status"], "PENDING_WALLET");
+    // #407: stable labels next to the raw statuses
+    assert_eq!((r.body["status"].as_str(), r.body["statusLabel"].as_str(), r.body["statusKind"].as_str()), (Some("OPEN"), Some("Open"), Some("active")));
+    assert_eq!(
+        (r.body["payouts"][0]["statusLabel"].as_str(), r.body["payouts"][0]["statusKind"].as_str()),
+        (Some("Waiting for wallet"), Some("pending"))
+    );
     assert!(r.body.get("lastEventId").is_none());
     assert_eq!(get(&e, "/bounties/999").await.status, StatusCode::NOT_FOUND);
     assert_eq!(get(&e, "/bounties/999").await.headers["cache-control"], "no-store");
@@ -466,6 +472,20 @@ async fn metrics_are_prometheus_text_and_can_require_a_token(pool: PgPool) {
         m.text
     );
     assert!(m.headers["content-type"].to_str().unwrap().starts_with("text/plain"));
+    let build = format!("skillescrow_build_info{{version=\"{}\",commit=\"{}\"}} 1", escrow_api::build_info::VERSION, escrow_api::build_info::COMMIT);
+    assert!(m.text.contains(&build), "{}", m.text);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn version_reports_the_running_build(pool: PgPool) {
+    let e = env(pool, false, vec![]);
+    let r = get(&e, "/version").await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["version"], env!("CARGO_PKG_VERSION"));
+    let commit = r.body["commit"].as_str().unwrap();
+    assert!(commit == "unknown" || (commit.len() >= 7 && commit.bytes().all(|b| b.is_ascii_hexdigit())), "{commit}");
+    let built = r.body["builtAt"].as_str().unwrap();
+    assert!(chrono::DateTime::parse_from_rfc3339(built).is_ok(), "{built}");
 }
 
 // ================= sign-in =================

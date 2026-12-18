@@ -35,6 +35,13 @@ impl Metrics {
 
     pub async fn render(&self, db: &Db) -> String {
         let mut out = String::new();
+        {
+            use crate::build_info::{COMMIT, VERSION};
+            let _ = writeln!(
+                out,
+                "# HELP skillescrow_build_info Running build; the value is always 1\n# TYPE skillescrow_build_info gauge\nskillescrow_build_info{{version=\"{VERSION}\",commit=\"{COMMIT}\"}} 1"
+            );
+        }
         let mut counter = |name: &str, help: &str, v: u64| {
             let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} counter\n{name} {v}");
         };

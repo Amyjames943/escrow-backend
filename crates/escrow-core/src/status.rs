@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::{fmt, str::FromStr};
 
 macro_rules! text_enum {
-    ($(#[$m:meta])* $name:ident { $($variant:ident => $text:literal),+ $(,)? }) => {
+    ($(#[$m:meta])* $name:ident { $($variant:ident => $text:literal, $label:literal, $kind:ident),+ $(,)? }) => {
         $(#[$m])*
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
         pub enum $name { $(#[serde(rename = $text)] $variant),+ }
@@ -13,6 +13,10 @@ macro_rules! text_enum {
         impl $name {
             pub const ALL: &'static [$name] = &[$($name::$variant),+];
             pub fn as_str(self) -> &'static str { match self { $($name::$variant => $text),+ } }
+            /// Human-readable label for clients. Stable: part of the public API.
+            pub fn label(self) -> &'static str { match self { $($name::$variant => $label),+ } }
+            /// Coarse category clients map to a color. Stable: part of the public API.
+            pub fn kind(self) -> StatusKind { match self { $($name::$variant => StatusKind::$kind),+ } }
         }
         impl fmt::Display for $name {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(self.as_str()) }
@@ -26,34 +30,45 @@ macro_rules! text_enum {
     };
 }
 
+/// Coarse category of a status, for picking a color: `pending`, `active`, `success`, `warning` or `error`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StatusKind {
+    Pending,
+    Active,
+    Success,
+    Warning,
+    Error,
+}
+
 text_enum!(
     /// Mirrors the contract's `Status`. Only the indexer writes it, from chain events.
     BountyStatus {
-        Open => "OPEN",
-        Released => "RELEASED",
-        Refunded => "REFUNDED",
-        Disputed => "DISPUTED",
-        Resolved => "RESOLVED",
+        Open => "OPEN", "Open", Active,
+        Released => "RELEASED", "Paid out", Success,
+        Refunded => "REFUNDED", "Refunded", Warning,
+        Disputed => "DISPUTED", "In dispute", Warning,
+        Resolved => "RESOLVED", "Dispute resolved", Success,
     }
 );
 
 text_enum!(
     PayoutStatus {
-        PendingWallet => "PENDING_WALLET",
-        Queued => "QUEUED",
-        Submitted => "SUBMITTED",
-        Confirmed => "CONFIRMED",
-        Failed => "FAILED",
-        AwaitingMaintainer => "AWAITING_MAINTAINER",
+        PendingWallet => "PENDING_WALLET", "Waiting for wallet", Pending,
+        Queued => "QUEUED", "Queued", Pending,
+        Submitted => "SUBMITTED", "Submitted", Active,
+        Confirmed => "CONFIRMED", "Paid", Success,
+        Failed => "FAILED", "Failed", Error,
+        AwaitingMaintainer => "AWAITING_MAINTAINER", "Awaiting maintainer", Warning,
     }
 );
 
 text_enum!(
     DisputeStatus {
-        Requested => "requested",
-        OpenedOnchain => "opened_onchain",
-        Resolved => "resolved",
-        Rejected => "rejected",
+        Requested => "requested", "Dispute requested", Pending,
+        OpenedOnchain => "opened_onchain", "Dispute open", Warning,
+        Resolved => "resolved", "Dispute resolved", Success,
+        Rejected => "rejected", "Dispute rejected", Error,
     }
 );
 
@@ -104,6 +119,34 @@ mod tests {
         assert_eq!(serde_json::to_string(&BountyStatus::Released).unwrap(), "\"RELEASED\"");
         assert_eq!(serde_json::to_string(&PayoutStatus::AwaitingMaintainer).unwrap(), "\"AWAITING_MAINTAINER\"");
         assert_eq!(serde_json::to_string(&DisputeStatus::OpenedOnchain).unwrap(), "\"opened_onchain\"");
+    }
+
+    #[test]
+    fn every_variant_has_a_stable_label_and_kind() {
+        use StatusKind::*;
+        let bounty: Vec<_> = BountyStatus::ALL.iter().map(|s| (s.label(), s.kind())).collect();
+        assert_eq!(
+            bounty,
+            [("Open", Active), ("Paid out", Success), ("Refunded", Warning), ("In dispute", Warning), ("Dispute resolved", Success)]
+        );
+        let payout: Vec<_> = PayoutStatus::ALL.iter().map(|s| (s.label(), s.kind())).collect();
+        assert_eq!(
+            payout,
+            [
+                ("Waiting for wallet", Pending),
+                ("Queued", Pending),
+                ("Submitted", Active),
+                ("Paid", Success),
+                ("Failed", Error),
+                ("Awaiting maintainer", Warning),
+            ]
+        );
+        let dispute: Vec<_> = DisputeStatus::ALL.iter().map(|s| (s.label(), s.kind())).collect();
+        assert_eq!(
+            dispute,
+            [("Dispute requested", Pending), ("Dispute open", Warning), ("Dispute resolved", Success), ("Dispute rejected", Error)]
+        );
+        assert_eq!(serde_json::to_string(&Warning).unwrap(), "\"warning\"");
     }
 
     #[test]

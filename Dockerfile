@@ -15,6 +15,9 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cargo chef cook --release --locked --recipe-path recipe.json
 COPY Cargo.toml Cargo.lock rust-toolchain.toml rustfmt.toml ./
 COPY crates ./crates
+# .git is not in the build context; pass `--build-arg GIT_COMMIT=$(git rev-parse --short=12 HEAD)` for GET /version.
+ARG GIT_COMMIT=unknown
+ENV GIT_COMMIT=$GIT_COMMIT
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cargo build --release --locked -p escrowd && cp target/release/escrowd /escrowd
 

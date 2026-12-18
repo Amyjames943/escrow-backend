@@ -41,6 +41,16 @@ pub async fn health(State(s): State<AppState>) -> Response {
         .into_response()
 }
 
+/// Which build is running: crate version, git commit and build time (#406).
+pub async fn version() -> Response {
+    use crate::build_info::{COMMIT, VERSION, built_at};
+    (
+        [(header::CACHE_CONTROL, "public, max-age=60")],
+        Json(json!({ "version": VERSION, "commit": COMMIT, "builtAt": built_at() })),
+    )
+        .into_response()
+}
+
 pub async fn metrics(State(s): State<AppState>, headers: HeaderMap) -> ApiResult<Response> {
     if s.cfg.metrics_token.is_none() {
         METRICS_PUBLIC_WARN.call_once(|| {
@@ -264,15 +274,36 @@ pub struct PrView {
     reviews: Vec<AiReview>,
 }
 
+/// A payout plus the stable `statusLabel` / `statusKind` clients render instead of mapping raw statuses.
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct PayoutView {
+    #[serde(flatten)]
+    pub payout: Payout,
+    pub status_label: &'static str,
+    pub status_kind: escrow_core::StatusKind,
+}
+
+impl From<Payout> for PayoutView {
+    fn from(payout: Payout) -> Self {
+        let st = payout.status();
+        Self { payout, status_label: st.label(), status_kind: st.kind() }
+    }
+}
+
 #[derive(Serialize, Clone)]
 pub struct Detail {
     #[serde(flatten)]
     pub bounty: Bounty,
+    #[serde(rename = "statusLabel")]
+    pub status_label: &'static str,
+    #[serde(rename = "statusKind")]
+    pub status_kind: escrow_core::StatusKind,
     pub repo: RepoName,
     /// Whether maintainers have enabled AI reviews for this repository.
     pub ai_reviews: bool,
     pub prs: Vec<PrView>,
-    pub payouts: Vec<Payout>,
+    pub payouts: Vec<PayoutView>,
 }
 
 /// Batch-load bounty details for a collection of bounty IDs.
@@ -344,11 +375,14 @@ pub async fn detail_of_many(
             })
             .collect();
 
-        let payouts = payouts_by_bounty.remove(&bounty_id).unwrap_or_default();
+        let payouts = payouts_by_bounty.remove(&bounty_id).unwrap_or_default().into_iter().map(PayoutView::from).collect();
+        let st = bounty.status();
 
         result.insert(
             bounty_id,
             Some(Detail {
+                status_label: st.label(),
+                status_kind: st.kind(),
                 bounty,
                 repo: RepoName {
                     full_name: repo.full_name,
