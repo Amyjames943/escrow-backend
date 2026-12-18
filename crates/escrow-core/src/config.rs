@@ -334,6 +334,8 @@ impl<'a> Reader<'a> {
     fn distinct(&mut self, (a, a_value): (&str, &str), (b, b_value): (&str, &str)) {
         if !a_value.is_empty() && a_value == b_value {
             self.errors.push(format!("{b}: must differ from {a}"));
+        }
+    }
     fn bounded_usize(&mut self, k: &str, default: usize, min: usize, max: usize) -> usize {
         let v: usize = self.number(k, default);
         if v < min || v > max {
@@ -682,10 +684,11 @@ impl Config {
             && monthly < daily
         {
             r.errors.push("AI_MONTHLY_BUDGET_USD: must not be smaller than AI_DAILY_BUDGET_USD".into());
-        let ai_max_diff_chars = bounded_usize(&mut r, "AI_MAX_DIFF_CHARS", 240_000, 10_000, 2_000_000);
-        let ai_max_pr_body_chars = bounded_usize(&mut r, "AI_MAX_PR_BODY_CHARS", 4_000, 500, 50_000);
-        let ai_max_issue_chars = bounded_usize(&mut r, "AI_MAX_ISSUE_CHARS", 8_000, 1_000, 100_000);
-        let ai_max_context_chars = bounded_usize(&mut r, "AI_MAX_CONTEXT_CHARS", 24_000, 1_000, 200_000);
+        }
+        let ai_max_diff_chars = r.bounded_usize("AI_MAX_DIFF_CHARS", 240_000, 10_000, 2_000_000);
+        let ai_max_pr_body_chars = r.bounded_usize("AI_MAX_PR_BODY_CHARS", 4_000, 500, 50_000);
+        let ai_max_issue_chars = r.bounded_usize("AI_MAX_ISSUE_CHARS", 8_000, 1_000, 100_000);
+        let ai_max_context_chars = r.bounded_usize("AI_MAX_CONTEXT_CHARS", 24_000, 1_000, 200_000);
 
         let tx_inclusion_fee_cap = r.number("TX_INCLUSION_FEE_CAP", 10_000u32);
         if tx_inclusion_fee_cap < 100 {
@@ -821,6 +824,13 @@ impl Config {
             vault_addr,
             vault_transit_key,
             vault_token,
+            vault_role_id,
+            vault_secret_id,
+            tx_inclusion_fee_cap,
+            ai_max_diff_chars,
+            ai_max_pr_body_chars,
+            ai_max_issue_chars,
+            ai_max_context_chars,
             warnings,
         } = self;
         let github = github.as_ref().map(|GithubAppConfig { app_id, slug, private_key, client_id, client_secret }| {
@@ -887,6 +897,13 @@ impl Config {
             ("vault_addr", json!(vault_addr.as_deref().map(mask_url))),
             ("vault_transit_key", json!(vault_transit_key)),
             ("vault_token", json!(secret(vault_token))),
+            ("vault_role_id", json!(secret(vault_role_id))),
+            ("vault_secret_id", json!(secret(vault_secret_id))),
+            ("tx_inclusion_fee_cap", json!(tx_inclusion_fee_cap)),
+            ("ai_max_diff_chars", json!(ai_max_diff_chars)),
+            ("ai_max_pr_body_chars", json!(ai_max_pr_body_chars)),
+            ("ai_max_issue_chars", json!(ai_max_issue_chars)),
+            ("ai_max_context_chars", json!(ai_max_context_chars)),
             ("warnings", json!(warnings)),
         ]
         .into_iter()

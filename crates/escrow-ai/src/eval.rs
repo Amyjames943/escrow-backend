@@ -244,7 +244,7 @@ fn render_junit(results: &[EvalResult]) -> String {
         results.len()
     ));
     for r in results {
-        out.push_str(&format!("  <testcase name=\"{}\" classname=\"escrow_ai.eval\"", xml_escape(r.name)));
+        out.push_str(&format!("  <testcase name=\"{}\" classname=\"escrow_ai.eval\"", xml_escape(&r.name)));
         if r.passed() {
             out.push_str(" />\n");
             continue;
@@ -379,9 +379,9 @@ mod tests {
     #[test]
     fn render_supports_text_json_and_junit() {
         let results = vec![
-            EvalResult { name: "ok case", verdict: Verdict::LikelyMeets, score: 90, flags: vec![], failures: vec![] },
+            EvalResult { name: "ok case".into(), verdict: Verdict::LikelyMeets, score: 90, flags: vec![], failures: vec![] },
             EvalResult {
-                name: "bad <case>",
+                name: "bad <case>".into(),
                 verdict: Verdict::DoesNotMeet,
                 score: 10,
                 flags: vec![],

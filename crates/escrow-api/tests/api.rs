@@ -110,6 +110,7 @@ fn env_with_lag(pool: PgPool, with_login: bool, admins: Vec<i64>, check_indexer_
     Env { app: router(state), db, chain, txb, login }
 }
 
+#[derive(Debug)]
 struct Resp {
     status: StatusCode,
     headers: axum::http::HeaderMap,
@@ -1454,7 +1455,7 @@ async fn reconcile_confirms_a_payout_whose_release_landed(pool: PgPool) {
     fund(&e, 4, 3).await;
     let admin = signed_in(&e, 1, "arb", None, true).await;
     let p = payouts::create_pending(&pool, 4, 7, 900).await.unwrap().unwrap();
-    payouts::release_from_pending(&pool, &p.id, "QUEUED", "GWIN").await.unwrap();
+    payouts::release_from_pending(&pool, &p.id, PayoutStatus::Queued, "GWIN").await.unwrap();
     payouts::mark_submitted(&pool, &p.id, "landedhash").await.unwrap();
     payouts::mark_failed(&pool, &p.id, "transaction failed on chain", false).await.unwrap();
     // chain says it actually landed to GWIN
@@ -1483,7 +1484,7 @@ async fn reconcile_requeues_when_the_bounty_is_still_open(pool: PgPool) {
     fund(&e, 4, 3).await;
     let admin = signed_in(&e, 1, "arb", None, true).await;
     let p = payouts::create_pending(&pool, 4, 7, 900).await.unwrap().unwrap();
-    payouts::release_from_pending(&pool, &p.id, "QUEUED", "GWIN").await.unwrap();
+    payouts::release_from_pending(&pool, &p.id, PayoutStatus::Queued, "GWIN").await.unwrap();
     payouts::mark_submitted(&pool, &p.id, "expiredhash").await.unwrap();
     payouts::mark_failed(&pool, &p.id, "transaction expired", false).await.unwrap();
     // chain is still Open (the tx was never seen)
@@ -1505,7 +1506,7 @@ async fn reconcile_reports_when_the_bounty_is_no_longer_ours_to_release(pool: Pg
     fund(&e, 4, 3).await;
     let admin = signed_in(&e, 1, "arb", None, true).await;
     let p = payouts::create_pending(&pool, 4, 7, 900).await.unwrap().unwrap();
-    payouts::release_from_pending(&pool, &p.id, "QUEUED", "GWIN").await.unwrap();
+    payouts::release_from_pending(&pool, &p.id, PayoutStatus::Queued, "GWIN").await.unwrap();
     payouts::mark_submitted(&pool, &p.id, "stalehash").await.unwrap();
     payouts::mark_failed(&pool, &p.id, "transaction failed on chain", false).await.unwrap();
     e.chain.set_status(4, BountyStatus::Refunded);

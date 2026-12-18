@@ -89,8 +89,6 @@ struct AuthOut {
     client_token: String,
     #[serde(default)]
     lease_duration: i64,
-    #[serde(default)]
-    renewable: bool,
 }
 
 #[derive(Deserialize)]
@@ -197,8 +195,8 @@ impl VaultTransitSigner {
         if out.auth.client_token.is_empty() {
             return Err(ChainError::Decode("vault approle login returned no client token".into()));
         }
-        *self.token.write().unwrap() = out.auth.client_token;
         self.note_lease(&out.auth);
+        *self.token.write().unwrap() = out.auth.client_token;
         Ok(())
     }
 

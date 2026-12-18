@@ -18,7 +18,7 @@ use crate::{
 use chrono::{Duration as ChronoDuration, Utc};
 use escrow_chain::{ChainReader, ReleaseSigner};
 use escrow_db::{
-    Db, Job, audit,
+    Db, Job,
     job_metrics::{self, Outcome},
     jobs, sessions, webhooks,
 };
@@ -355,7 +355,7 @@ async fn run_solvency_checks(
                 if let Some(msg) = alert_msg {
                     tracing::warn!(token = %token, severity = ?check.severity, "solvency alert: {}", msg);
                     if check.severity == crate::solvency::SolvencySeverity::Critical {
-                        alerts.send(&[Alert::new(&format!("solvency_{}", token), msg)], Instant::now()).await;
+                        alerts.send(&[Alert::new(format!("solvency_{token}"), msg)], Instant::now()).await;
                     }
                 }
             }

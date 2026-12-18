@@ -162,7 +162,7 @@ pub async fn update(
     let updated = subscriptions::get(&s.db.pool, &id)
         .await
         .map_err(|_| ApiError::internal())?
-        .ok_or_else(|| ApiError::internal())?;
+        .ok_or_else(ApiError::internal)?;
 
     Ok(Json(updated.into()))
 }

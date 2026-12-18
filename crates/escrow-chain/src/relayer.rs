@@ -47,8 +47,7 @@ pub struct PreparedRelease {
 
 impl Relayer {
     pub fn new(chain: SorobanChain, secret: &str) -> Result<Self, ChainError> {
-        Ok(Self { chain, signer: Signer::from_secret(secret)?, channels: None, confirm_wait: DEFAULT_RELAYER_CONFIRM_WAIT })
-        Ok(Self { chain, signer: Signer::from_secret(secret)?, channels: None, fee_cap: 10_000 })
+        Ok(Self { chain, signer: Signer::from_secret(secret)?, channels: None, confirm_wait: DEFAULT_RELAYER_CONFIRM_WAIT, fee_cap: 10_000 })
     }
 
     /// Sets the inclusion-fee cap in stroops.
@@ -70,6 +69,8 @@ impl Relayer {
     pub fn with_confirm_wait(mut self, wait: Duration) -> Self {
         self.confirm_wait = wait;
         self
+    }
+
     /// Inclusion fee from the network's recent percentiles, capped. Falls back to [`tx::BASE_FEE`].
     async fn inclusion_fee(&self) -> u32 {
         match self.chain.rpc.get_fee_stats().await {

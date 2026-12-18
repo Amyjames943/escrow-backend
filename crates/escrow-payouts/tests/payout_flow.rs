@@ -799,7 +799,7 @@ async fn backing_off_oldest_twenty_payouts_do_not_starve_newer_five(pool: PgPool
         )
         .await
         .unwrap();
-        e.chain.put(bounty_id, BountyStatus::Open, true, None);
+        e.chain.put(bounty_id as u64, BountyStatus::Open, true, None);
         on_merge(&e.d, bounty_id, 200 + idx as i32, 900).await.unwrap();
 
         let payout = payouts::for_bounty(&pool, bounty_id).await.unwrap().unwrap();

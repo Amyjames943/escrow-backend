@@ -125,34 +125,6 @@ pub async fn record_reconciliation_audit(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use async_trait::async_trait;
-    use escrow_chain::{ChainError, ChainReader};
-
-    struct FakeReaderForReconcile {
-        oldest_ledger: u32,
-    }
-
-    #[async_trait]
-    impl ChainReader for FakeReaderForReconcile {
-        async fn get_bounty(&self, _id: u64) -> Result<escrow_chain::ChainBounty, ChainError> {
-            Err(ChainError::Invalid("not used".into()))
-        }
-        async fn get_config(&self) -> Result<escrow_chain::ContractConfig, ChainError> {
-            Err(ChainError::Invalid("not used".into()))
-        }
-        async fn latest_ledger(&self) -> Result<u32, ChainError> {
-            Ok(self.oldest_ledger + 1000)
-        }
-        async fn get_totals(&self, _token: &str) -> Result<escrow_chain::TokenTotals, ChainError> {
-            Err(ChainError::Invalid("not used".into()))
-        }
-        async fn get_token(&self, _token: &str) -> Result<Option<escrow_chain::TokenInfo>, ChainError> {
-            Err(ChainError::Invalid("not used".into()))
-        }
-        async fn get_oldest_ledger(&self) -> Result<u32, ChainError> {
-            Ok(self.oldest_ledger)
-        }
-    }
 
     #[test]
     fn event_gap_size_calculation() {

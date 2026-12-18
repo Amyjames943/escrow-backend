@@ -9,7 +9,7 @@ use crate::{
 use escrow_core::criteria::parse_criteria;
 use escrow_db::{Db, audit, bounties, github};
 use escrow_github::payloads::{InstallationEvent, IssueCommentEvent, IssuesEvent, PullRequestEvent, RepositoryEvent};
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 #[derive(Clone)]

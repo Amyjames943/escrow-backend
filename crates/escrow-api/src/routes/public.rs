@@ -13,7 +13,7 @@ use escrow_core::security::ct_eq;
 use escrow_db::{
     AiReview, Bounty, Payout, PullRequest,
     bounties::{self, ListFilter, Listed, RepoName, Sort},
-    payouts, prs, reviews, users,
+    github, payouts, prs, reviews, users,
 };
 use escrow_engine::ops::health_report;
 use serde::{Deserialize, Serialize};

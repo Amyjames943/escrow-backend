@@ -337,7 +337,7 @@ impl FeeStatsWire {
 impl RpcClient {
     /// Reads `getFeeStats` so callers can bid an inclusion fee the network is actually accepting.
     pub async fn get_fee_stats(&self) -> Result<FeeStatsWire, ChainError> {
-        self.call("getFeeStats", json!({})).await
+        self.call("getFeeStats", json!({}), Some(RetryPolicy::DEFAULT_READ)).await
     }
 }
 
