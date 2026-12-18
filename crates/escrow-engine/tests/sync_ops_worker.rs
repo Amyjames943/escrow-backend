@@ -15,7 +15,7 @@ use escrow_engine::{
         CardOutcome, GithubCommenter, GithubNotifier, IssueCommenter, announce_payout, dispute_comment_body, post_dispute_comment,
         refresh_bounty_card, send_refund_reminders, sync_installations,
     },
-    worker::{WorkerDeps, handle_job, run_queue},
+    worker::{WorkerDeps, handle_job, run_alerts_tick, run_queue},
 };
 use escrow_github::{GithubError, InstallationInfo, RepoInfo};
 use escrow_payouts::Notifier;
@@ -640,6 +640,20 @@ async fn webhook_job_with_missing_id_or_event_is_buried_dead(pool: PgPool) {
     assert!(errors[0].0.as_deref().unwrap_or_default().contains("`id`"));
     assert!(errors[1].0.as_deref().unwrap_or_default().contains("`event`"));
     assert!(errors.iter().all(|(_, attempts)| *attempts == 1));
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn exhausted_expired_lease_is_reaped_on_alerts_tick(pool: PgPool) {
+    let w = world(pool.clone()).await;
+    jobs::enqueue(&pool, kinds::WEBHOOK, &json!({ "id": "d-exp", "event": "ping" }), Utc::now(), 1, None).await.unwrap();
+    // Claim with an already-expired lease and no attempts left (attempts == 1 == max_attempts).
+    let job = jobs::claim(&pool, &[kinds::WEBHOOK], -10).await.unwrap().unwrap();
+    assert_eq!(job.attempts, 1);
+    assert_eq!(jobs::count_dead(&pool).await.unwrap(), 0);
+
+    run_alerts_tick(&worker(&w, None)).await;
+    assert_eq!(jobs::count_dead(&pool).await.unwrap(), 1);
+    assert_eq!(status_of(&pool, kinds::WEBHOOK).await, ["dead"]);
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]

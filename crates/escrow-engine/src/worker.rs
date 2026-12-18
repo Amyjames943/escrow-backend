@@ -266,43 +266,12 @@ pub async fn run_periodic(w: Arc<WorkerDeps>, stop: CancellationToken) {
                     Err(e) => tracing::warn!(error = %e, "reminders skipped"),
                 }
             }
-            _ = alerts.tick() => {
-                // #108: the failed-read case is its own alert, so pass the Result through rather
-                // than silently collapsing the error to None.
-                let balance = match &w.relayer {
-                    Some(r) => Some(r.balance_xlm().await.map_err(|e| e.to_string())),
-                    None => None,
-                };
-                // #369: every channel account is checked too; a dry one is quarantined and stalls payouts.
-                let channel_balances = match &w.relayer {
-                    Some(r) => r
-                        .channel_balances_xlm()
-                        .await
-                        .into_iter()
-                        .map(|(addr, bal)| (addr, bal.map_err(|e| e.to_string())))
-                        .collect(),
-                    None => vec![],
-                };
-                let tip = w.chain.latest_ledger().await.ok();
-                match collect_alerts(&w.db, &AlertInputs {
-                    relayer_balance_xlm: balance,
-                    min_relayer_xlm: w.min_relayer_xlm,
-                    channel_balances,
-                    latest_ledger: tip,
-                    now: Utc::now(),
-                })
-                .await
-                {
-                    Ok(msgs) => { w.alerts.send(&msgs, Instant::now()).await; }
-                    Err(e) => tracing::warn!(error = %e, "alert check failed"),
-                }
-            }
+            _ = alerts.tick() => run_alerts_tick(&w).await,
             _ = housekeeping.tick() => {
                 let now = Utc::now();
                 let _ = sessions::purge_expired(&w.db.pool, now).await;
                 let _ = sessions::purge_challenges(&w.db.pool, now - ChronoDuration::days(1)).await;
                 let _ = jobs::purge_done(&w.db.pool, now - ChronoDuration::days(7)).await;
-                let _ = jobs::reap_exhausted(&w.db.pool).await;
                 // rate-limit windows older than a day are never read again (the shared limiter counts per window)
                 let _ = escrow_db::rate_limits::prune(&w.db.pool, 86_400).await;
             }
@@ -323,6 +292,46 @@ pub async fn run_periodic(w: Arc<WorkerDeps>, stop: CancellationToken) {
         }
     }
     flush_rpc_metrics_logged(&w.db).await;
+}
+
+pub async fn run_alerts_tick(w: &WorkerDeps) {
+    if let Err(e) = jobs::reap_exhausted(&w.db.pool).await {
+        tracing::warn!(error = %e, "reap_exhausted failed");
+    }
+    // #108: the failed-read case is its own alert, so pass the Result through rather
+    // than silently collapsing the error to None.
+    let balance = match &w.relayer {
+        Some(r) => Some(r.balance_xlm().await.map_err(|e| e.to_string())),
+        None => None,
+    };
+    // #369: every channel account is checked too; a dry one is quarantined and stalls payouts.
+    let channel_balances = match &w.relayer {
+        Some(r) => r
+            .channel_balances_xlm()
+            .await
+            .into_iter()
+            .map(|(addr, bal)| (addr, bal.map_err(|e| e.to_string())))
+            .collect(),
+        None => vec![],
+    };
+    let tip = w.chain.latest_ledger().await.ok();
+    match collect_alerts(
+        &w.db,
+        &AlertInputs {
+            relayer_balance_xlm: balance,
+            min_relayer_xlm: w.min_relayer_xlm,
+            channel_balances,
+            latest_ledger: tip,
+            now: Utc::now(),
+        },
+    )
+    .await
+    {
+        Ok(msgs) => {
+            w.alerts.send(&msgs, Instant::now()).await;
+        }
+        Err(e) => tracing::warn!(error = %e, "alert check failed"),
+    }
 }
 
 async fn flush_rpc_metrics_logged(db: &Db) {
