@@ -463,6 +463,29 @@ paths:
         '403': { $ref: '#/components/responses/Error' }
         '404': { $ref: '#/components/responses/Error' }
         '409': { $ref: '#/components/responses/Error' }
+  /admin/payouts/{id}/reconcile:
+    post:
+      tags: [Admin]
+      summary: Reconcile a FAILED payout that already has a submitted transaction hash
+      description: Reads the bounty from the chain and confirms, requeues, or reports the payout accordingly.
+      security: [{ sessionCookie: [], csrf: [] }]
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses:
+        '200':
+          description: Reconciled
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [outcome, chainStatus, txHash]
+                properties:
+                  outcome: { type: string, enum: [confirmed, requeued, reported] }
+                  chainStatus: { type: string }
+                  chainWinner: { type: [string, 'null'] }
+                  txHash: { type: string }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
   /admin/repos/{id}/ai-reviews:
     put:
       tags: [Admin]
@@ -531,6 +554,23 @@ paths:
                         createdAt: { type: string, format: date-time }
                   nextCursor: { type: [string, 'null'] }
         '400': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+  /admin/audit/verify:
+    get:
+      tags: [Admin]
+      summary: Verify the integrity of the audit log hash chain
+      security: [{ sessionCookie: [] }]
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  verified: { type: boolean }
+                  lastVerified: { type: string, format: date-time }
+                  status: { type: string }
         '403': { $ref: '#/components/responses/Error' }
   /admin/status:
     get:
