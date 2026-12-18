@@ -223,6 +223,16 @@ pub struct Config {
     pub vault_token: Option<String>,
     /// Configuration warnings (non-fatal but should be addressed)
     pub warnings: Vec<String>,
+    /// Optional AppRole credentials; used to mint a token when `vault_token` is absent
+    pub vault_role_id: Option<String>,
+    pub vault_secret_id: Option<String>,
+    /// Cap on the transaction inclusion fee in stroops
+    pub tx_inclusion_fee_cap: u32,
+    /// AI prompt size limits (chars), each validated against fixed min/max bounds
+    pub ai_max_diff_chars: usize,
+    pub ai_max_pr_body_chars: usize,
+    pub ai_max_issue_chars: usize,
+    pub ai_max_context_chars: usize,
 }
 
 impl fmt::Debug for Config {
@@ -324,6 +334,13 @@ impl<'a> Reader<'a> {
     fn distinct(&mut self, (a, a_value): (&str, &str), (b, b_value): (&str, &str)) {
         if !a_value.is_empty() && a_value == b_value {
             self.errors.push(format!("{b}: must differ from {a}"));
+    fn bounded_usize(&mut self, k: &str, default: usize, min: usize, max: usize) -> usize {
+        let v: usize = self.number(k, default);
+        if v < min || v > max {
+            self.errors.push(format!("{k}: must be between {min} and {max}"));
+            default
+        } else {
+            v
         }
     }
     fn url(&mut self, k: &str, default: Option<&str>) -> String {
@@ -480,11 +497,20 @@ impl Config {
         let vault_addr = r.optional("VAULT_ADDR");
         let vault_transit_key = r.optional("VAULT_TRANSIT_KEY");
         let vault_token = r.optional("VAULT_TOKEN");
+        let vault_role_id = r.optional("VAULT_ROLE_ID");
+        let vault_secret_id = r.optional("VAULT_SECRET_ID");
         match relayer_signer.as_str() {
             "local" => {}
             "vault" => {
-                if vault_addr.is_none() || vault_transit_key.is_none() || vault_token.is_none() {
-                    r.errors.push("RELAYER_SIGNER=vault: needs VAULT_ADDR, VAULT_TRANSIT_KEY and VAULT_TOKEN".into());
+                let has_token = vault_token.is_some();
+                let has_approle = vault_role_id.is_some() && vault_secret_id.is_some();
+                if vault_addr.is_none() || vault_transit_key.is_none() || (!has_token && !has_approle) {
+                    r.errors.push(
+                        "RELAYER_SIGNER=vault: needs VAULT_ADDR, VAULT_TRANSIT_KEY and either VAULT_TOKEN or VAULT_ROLE_ID+VAULT_SECRET_ID".into(),
+                    );
+                }
+                if vault_role_id.is_some() != vault_secret_id.is_some() {
+                    r.errors.push("VAULT_ROLE_ID/VAULT_SECRET_ID: set both or neither".into());
                 }
                 if relayer_secret.is_some() {
                     r.errors.push("RELAYER_SIGNER=vault: remove RELAYER_SECRET, the key stays in Vault".into());
@@ -656,6 +682,14 @@ impl Config {
             && monthly < daily
         {
             r.errors.push("AI_MONTHLY_BUDGET_USD: must not be smaller than AI_DAILY_BUDGET_USD".into());
+        let ai_max_diff_chars = bounded_usize(&mut r, "AI_MAX_DIFF_CHARS", 240_000, 10_000, 2_000_000);
+        let ai_max_pr_body_chars = bounded_usize(&mut r, "AI_MAX_PR_BODY_CHARS", 4_000, 500, 50_000);
+        let ai_max_issue_chars = bounded_usize(&mut r, "AI_MAX_ISSUE_CHARS", 8_000, 1_000, 100_000);
+        let ai_max_context_chars = bounded_usize(&mut r, "AI_MAX_CONTEXT_CHARS", 24_000, 1_000, 200_000);
+
+        let tx_inclusion_fee_cap = r.number("TX_INCLUSION_FEE_CAP", 10_000u32);
+        if tx_inclusion_fee_cap < 100 {
+            r.errors.push("TX_INCLUSION_FEE_CAP: must be at least 100 stroops".into());
         }
 
         let cfg = Config {
@@ -719,6 +753,13 @@ impl Config {
             vault_transit_key,
             vault_token,
             warnings: r.warnings,
+            vault_role_id,
+            vault_secret_id,
+            tx_inclusion_fee_cap,
+            ai_max_diff_chars,
+            ai_max_pr_body_chars,
+            ai_max_issue_chars,
+            ai_max_context_chars,
         };
         if r.errors.is_empty() { Ok(cfg) } else { Err(ConfigError(r.errors)) }
     }
@@ -1130,6 +1171,42 @@ mod tests {
         let e = Config::from_map(&with(&[("RELAYER_SIGNER", "vault")])).unwrap_err().to_string();
         assert!(e.contains("VAULT_ADDR"));
         assert!(Config::from_map(&with(&[("RELAYER_SIGNER", "hsm")])).unwrap_err().to_string().contains("RELAYER_SIGNER"));
+    }
+
+    #[test]
+    fn vault_accepts_a_token_or_approle_credentials() {
+        let base_vault = [("RELAYER_SIGNER", "vault"), ("VAULT_ADDR", "https://vault.internal:8200"), ("VAULT_TRANSIT_KEY", "relayer")];
+        let with_token = [("VAULT_TOKEN", "s.testtoken")];
+        assert!(Config::from_map(&with(&[base_vault.as_slice(), with_token.as_slice()].concat())).is_ok());
+        let with_approle = [("VAULT_ROLE_ID", "role"), ("VAULT_SECRET_ID", "secret")];
+        assert!(Config::from_map(&with(&[base_vault.as_slice(), with_approle.as_slice()].concat())).is_ok());
+        let half = [("VAULT_ROLE_ID", "role")];
+        let e = Config::from_map(&with(&[base_vault.as_slice(), half.as_slice()].concat())).unwrap_err().to_string();
+        assert!(e.contains("VAULT_ROLE_ID") || e.contains("VAULT_TOKEN"));
+        let only_role = [("VAULT_ROLE_ID", "role")];
+        assert!(Config::from_map(&with(&[base_vault.as_slice(), only_role.as_slice()].concat())).is_err());
+    }
+
+    #[test]
+    fn ai_size_limits_are_bounded_and_tunable() {
+        let c = Config::from_map(&base()).unwrap();
+        assert_eq!(c.ai_max_diff_chars, 240_000);
+        assert_eq!(c.ai_max_pr_body_chars, 4_000);
+        assert_eq!(c.ai_max_issue_chars, 8_000);
+        assert_eq!(c.ai_max_context_chars, 24_000);
+        let c = Config::from_map(&with(&[("AI_MAX_DIFF_CHARS", "20000"), ("AI_MAX_ISSUE_CHARS", "1500")])).unwrap();
+        assert_eq!(c.ai_max_diff_chars, 20_000);
+        assert_eq!(c.ai_max_issue_chars, 1_500);
+        assert!(Config::from_map(&with(&[("AI_MAX_DIFF_CHARS", "10")])).is_err());
+        assert!(Config::from_map(&with(&[("AI_MAX_DIFF_CHARS", "99999999")])).is_err());
+        assert!(Config::from_map(&with(&[("AI_MAX_ISSUE_CHARS", "0")])).is_err());
+    }
+
+    #[test]
+    fn tx_inclusion_fee_cap_is_bounded() {
+        assert_eq!(Config::from_map(&base()).unwrap().tx_inclusion_fee_cap, 10_000);
+        assert_eq!(Config::from_map(&with(&[("TX_INCLUSION_FEE_CAP", "500")])).unwrap().tx_inclusion_fee_cap, 500);
+        assert!(Config::from_map(&with(&[("TX_INCLUSION_FEE_CAP", "10")])).is_err());
     }
 
     #[test]
