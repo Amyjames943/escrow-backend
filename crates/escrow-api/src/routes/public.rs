@@ -269,6 +269,8 @@ pub struct Detail {
     #[serde(flatten)]
     pub bounty: Bounty,
     pub repo: RepoName,
+    /// Whether maintainers have enabled AI reviews for this repository.
+    pub ai_reviews: bool,
     pub prs: Vec<PrView>,
     pub payouts: Vec<Payout>,
 }
@@ -330,6 +332,7 @@ pub async fn detail_of_many(
     // Assemble details.
     for (bounty, repo) in bounty_rows {
         let bounty_id = bounty.id;
+        let ai_reviews = github::ai_reviews_enabled(&s.db.pool, repo.id).await?;
 
         let prs = prs_by_bounty
             .remove(&bounty_id)
@@ -350,6 +353,7 @@ pub async fn detail_of_many(
                 repo: RepoName {
                     full_name: repo.full_name,
                 },
+                ai_reviews,
                 prs,
                 payouts,
             }),
