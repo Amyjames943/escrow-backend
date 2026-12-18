@@ -23,17 +23,21 @@ pub struct ChainSettings {
     pub network_passphrase: String,
     pub contract_id: String,
     pub timeout: Duration,
+    /// How long a wallet-signed transaction stays valid, in seconds (#367).
+    pub user_tx_valid_secs: u64,
 }
 
 impl ChainSettings {
-    /// Builds settings with the default 20 s RPC timeout. Use [`Self::with_timeout`] from
-    /// `runtime` to apply a configured `STELLAR_RPC_TIMEOUT_SECS` (#112).
+    /// Builds settings with the default 20 s RPC timeout and 600 s user-tx validity window.
+    /// Use [`Self::with_timeout`] and [`Self::with_user_tx_valid_secs`] from `runtime` to apply
+    /// the operator-tuned values.
     pub fn new(rpc_url: &str, network_passphrase: &str, contract_id: &str) -> Self {
         Self {
             rpc_url: rpc_url.into(),
             network_passphrase: network_passphrase.into(),
             contract_id: contract_id.into(),
             timeout: Duration::from_secs(20),
+            user_tx_valid_secs: USER_TX_VALID_SECS,
         }
     }
 
@@ -41,6 +45,12 @@ impl ChainSettings {
     /// existing callers (fake RPC tests, `escrowd doctor`) keep the 20 s default.
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    /// #367: lets the runtime apply the operator-tuned wallet signing window.
+    pub fn with_user_tx_valid_secs(mut self, secs: u64) -> Self {
+        self.user_tx_valid_secs = secs;
         self
     }
 }
@@ -52,9 +62,11 @@ pub struct SorobanChain {
     pub(crate) network_id: [u8; 32],
     pub(crate) contract: [u8; 32],
     pub(crate) contract_id: Arc<str>,
+    user_tx_valid_secs: u64,
 }
 
-/// How long a transaction we prepare for a person's wallet stays valid: time to open the wallet and approve.
+/// Default how long a transaction we prepare for a person's wallet stays valid: time to open the
+/// wallet and approve. Operators override this via `USER_TX_VALID_SECS` (#367).
 const USER_TX_VALID_SECS: u64 = 600;
 /// The relayer submits immediately; a short window means an unlucky transaction expires instead of lingering.
 pub(crate) const RELAYER_TX_VALID_SECS: u64 = 120;
@@ -68,6 +80,7 @@ impl SorobanChain {
             network_id: tx::network_id(&s.network_passphrase),
             contract: keys::contract_bytes(&s.contract_id)?,
             contract_id: s.contract_id.as_str().into(),
+            user_tx_valid_secs: s.user_tx_valid_secs,
         })
     }
 
@@ -113,7 +126,7 @@ impl SorobanChain {
     /// Builds, simulates and assembles a call for `source` to sign. Returns the unsigned envelope as base64.
     async fn prepare(&self, source: &str, function: &str, args: Vec<ScVal>) -> Result<BuiltTx, ChainError> {
         let (seq, _) = self.account(source).await?;
-        let t = tx::invoke_tx(keys::account_bytes(source)?, seq + 1, self.contract, function, args, tx::now_secs() + USER_TX_VALID_SECS)?;
+        let t = tx::invoke_tx(keys::account_bytes(source)?, seq + 1, self.contract, function, args, tx::now_secs() + self.user_tx_valid_secs)?;
         let sim = self.simulate(&t).await?;
         let built = tx::assemble(t, &sim)?;
         let valid_until = tx::max_time(&built).ok_or_else(|| ChainError::Decode("prepared transaction has no time bound".into()))?;

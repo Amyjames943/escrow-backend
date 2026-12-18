@@ -397,7 +397,7 @@ async fn health_is_ok_when_dependencies_answer_and_the_indexer_keeps_up(pool: Pg
 async fn every_alert_condition_is_reported_and_a_calm_system_is_silent(pool: PgPool) {
     let w = world(pool.clone()).await;
     let calm =
-        AlertInputs { relayer_balance_xlm: Some(Ok(500.0)), min_relayer_xlm: 50.0, latest_ledger: Some(10_000), now: Utc::now() };
+        AlertInputs { relayer_balance_xlm: Some(Ok(500.0)), min_relayer_xlm: 50.0, channel_balances: vec![], latest_ledger: Some(10_000), now: Utc::now() };
     assert!(collect_alerts(&w.db, &calm).await.unwrap().is_empty());
 
     open_bounty(&w, 4, 3).await;
@@ -413,7 +413,7 @@ async fn every_alert_condition_is_reported_and_a_calm_system_is_silent(pool: PgP
 
     let all = collect_alerts(
         &w.db,
-        &AlertInputs { relayer_balance_xlm: Some(Ok(3.0)), min_relayer_xlm: 50.0, latest_ledger: Some(10_000), now: Utc::now() },
+        &AlertInputs { relayer_balance_xlm: Some(Ok(3.0)), min_relayer_xlm: 50.0, channel_balances: vec![], latest_ledger: Some(10_000), now: Utc::now() },
     )
     .await
     .unwrap();
@@ -442,6 +442,7 @@ async fn a_failing_balance_read_produces_its_own_alert(pool: PgPool) {
         &AlertInputs {
             relayer_balance_xlm: Some(Ok(1.0)),
             min_relayer_xlm: 50.0,
+            channel_balances: vec![],
             latest_ledger: Some(10_000),
             now: Utc::now(),
         },
@@ -459,6 +460,7 @@ async fn a_failing_balance_read_produces_its_own_alert(pool: PgPool) {
         &AlertInputs {
             relayer_balance_xlm: Some(Err(signer_error.clone())),
             min_relayer_xlm: 50.0,
+            channel_balances: vec![],
             latest_ledger: Some(10_000),
             now: Utc::now(),
         },
@@ -497,7 +499,7 @@ async fn a_growing_indexer_lag_is_sent_once_per_cooldown(pool: PgPool) {
     let t0 = Instant::now();
     let mut delivered = vec![];
     for (mins, tip) in [(0u64, 9_075u32), (1, 9_090), (10, 9_200), (59, 9_900), (60, 9_960)] {
-        let inputs = AlertInputs { relayer_balance_xlm: None, min_relayer_xlm: 50.0, latest_ledger: Some(tip), now: Utc::now() };
+        let inputs = AlertInputs { relayer_balance_xlm: None, min_relayer_xlm: 50.0, channel_balances: vec![], latest_ledger: Some(tip), now: Utc::now() };
         let alerts = collect_alerts(&w.db, &inputs).await.unwrap();
         delivered.extend(s.send(&alerts, t0 + std::time::Duration::from_secs(mins * 60)).await);
     }

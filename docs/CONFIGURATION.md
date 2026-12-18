@@ -68,6 +68,7 @@ Secrets never appear in logs or `Debug` output.
 | `VAULT_TRANSIT_KEY` | none | Name of the Vault Transit key. |
 | `VAULT_TOKEN` | none | Vault token. Secret. |
 | `RELAYER_CONFIRM_WAIT_SECS` | `60` | How long the relayer waits for a submitted release to confirm, in seconds. Must be `1`..=`120` (the submit-validity window). Raise on congested networks; tests use a few milliseconds. |
+| `USER_TX_VALID_SECS` | `600` | How long a wallet-signed transaction (fund, release, refund, …) stays valid, in seconds. Must be `30`..=`3600`. Shorten on mainnet if wallets should not leave unsigned transactions open. |
 | `ALERT_WEBHOOK_URL` | none | Receives `{ "text": "SkillEscrow: …" }` for each alert (Slack-compatible), each distinct message at most once an hour. **Must be a valid `https://` URL** (except on `STELLAR_NETWORK=local` where `http://` is accepted). Validated at start-up; malformed URLs cause a configuration error. |
 
 ## AI review (optional, advisory)

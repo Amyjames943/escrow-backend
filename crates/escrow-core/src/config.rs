@@ -16,6 +16,10 @@ pub const MAX_INDEXER_INTERVAL_SECS: u64 = 3600;
 /// exactly the window's edge would already be out of range by the time the request arrives.
 pub const MAX_INDEXER_LOOKBACK_LEDGERS: u32 = 120_000;
 pub const MAX_REVIEW_DEBOUNCE_SECS: u64 = 3600;
+/// How long a wallet-signed transaction stays valid. Floor leaves time to open a wallet;
+/// ceiling stops an operator setting a window that outlives a typical session.
+pub const MIN_USER_TX_VALID_SECS: u64 = 30;
+pub const MAX_USER_TX_VALID_SECS: u64 = 3600;
 
 /// Every environment variable [`Config`] reads. Reading an unlisted name panics in debug builds, and a test
 /// requires each listed name to appear in `docs/CONFIGURATION.md` and `.env.example`.
@@ -68,6 +72,7 @@ pub const ENV_VARS: &[&str] = &[
     "RELAYER_CHANNEL_SECRETS",
     "RELAYER_MIN_XLM_ALERT",
     "RELAYER_CONFIRM_WAIT_SECS",
+    "USER_TX_VALID_SECS",
     "RELAYER_SIGNER",
     "VAULT_ADDR",
     "VAULT_TRANSIT_KEY",
@@ -193,6 +198,9 @@ pub struct Config {
     /// terminal state before giving up with `TxOutcome::NotFound` (#113). Also used by
     /// the restore flow when archived contract state has to be re-established first.
     pub relayer_confirm_wait_secs: u64,
+    /// How long a transaction we prepare for a person's wallet stays valid (seconds).
+    /// Tunable so operators can shorten the window on mainnet (#367).
+    pub user_tx_valid_secs: u64,
     pub indexer_interval_secs: u64,
     pub indexer_lookback_ledgers: u32,
     pub review_debounce_secs: u64,
@@ -558,6 +566,14 @@ impl Config {
             r.errors.push("RELAYER_CONFIRM_WAIT_SECS: must be between 1 and 120 (the submitted-tx validity window)".into());
         }
 
+        // #367: the wallet needs time to open and approve, but a very long window keeps a stale
+        // transaction alive. Bound the operator's choice the same way other timings are bounded.
+        let user_tx_valid_secs = r.number_in(
+            "USER_TX_VALID_SECS",
+            600u64,
+            MIN_USER_TX_VALID_SECS..=MAX_USER_TX_VALID_SECS,
+        );
+
         let ai_price_input = r.number("AI_PRICE_INPUT_PER_MTOK", 3.0f64);
         let ai_price_output = r.number("AI_PRICE_OUTPUT_PER_MTOK", 15.0f64);
         if ai_price_input <= 0.0 || ai_price_output <= 0.0 {
@@ -681,6 +697,7 @@ impl Config {
             max_days,
             stellar_rpc_timeout_secs,
             relayer_confirm_wait_secs,
+            user_tx_valid_secs,
             indexer_interval_secs: r.number_in("INDEXER_INTERVAL_SECS", 5u64, 1..=MAX_INDEXER_INTERVAL_SECS),
             indexer_lookback_ledgers: r.number_in("INDEXER_LOOKBACK_LEDGERS", 1000u32, 0..=MAX_INDEXER_LOOKBACK_LEDGERS),
             review_debounce_secs: r.number_in("REVIEW_DEBOUNCE_SECS", 300u64, 0..=MAX_REVIEW_DEBOUNCE_SECS),
@@ -748,6 +765,7 @@ impl Config {
             max_days,
             stellar_rpc_timeout_secs,
             relayer_confirm_wait_secs,
+            user_tx_valid_secs,
             indexer_interval_secs,
             indexer_lookback_ledgers,
             review_debounce_secs,
@@ -813,6 +831,7 @@ impl Config {
             ("max_days", json!(max_days)),
             ("stellar_rpc_timeout_secs", json!(stellar_rpc_timeout_secs)),
             ("relayer_confirm_wait_secs", json!(relayer_confirm_wait_secs)),
+            ("user_tx_valid_secs", json!(user_tx_valid_secs)),
             ("indexer_interval_secs", json!(indexer_interval_secs)),
             ("indexer_lookback_ledgers", json!(indexer_lookback_ledgers)),
             ("review_debounce_secs", json!(review_debounce_secs)),
@@ -1135,12 +1154,24 @@ mod tests {
     }
 
     #[test]
+    fn user_tx_valid_secs_defaults_to_600_and_bounds_the_window() {
+        assert_eq!(Config::from_map(&base()).unwrap().user_tx_valid_secs, 600);
+        assert_eq!(Config::from_map(&with(&[("USER_TX_VALID_SECS", "30")])).unwrap().user_tx_valid_secs, 30);
+        assert_eq!(Config::from_map(&with(&[("USER_TX_VALID_SECS", "3600")])).unwrap().user_tx_valid_secs, 3600);
+        for bad in ["0", "29", "3601", "abc"] {
+            let e = Config::from_map(&with(&[("USER_TX_VALID_SECS", bad)])).unwrap_err().to_string();
+            assert!(e.contains("USER_TX_VALID_SECS"), "USER_TX_VALID_SECS={bad}: {e}");
+        }
+    }
+
+    #[test]
     fn bounded_settings_accept_their_limits_and_reject_beyond() {
         for (key, min, max) in [
             ("WORKER_CONCURRENCY", 1, MAX_WORKER_CONCURRENCY as u64),
             ("INDEXER_INTERVAL_SECS", 1, MAX_INDEXER_INTERVAL_SECS),
             ("INDEXER_LOOKBACK_LEDGERS", 0, u64::from(MAX_INDEXER_LOOKBACK_LEDGERS)),
             ("REVIEW_DEBOUNCE_SECS", 0, MAX_REVIEW_DEBOUNCE_SECS),
+            ("USER_TX_VALID_SECS", MIN_USER_TX_VALID_SECS, MAX_USER_TX_VALID_SECS),
         ] {
             for ok in [min, max] {
                 assert!(Config::from_map(&with(&[(key, &ok.to_string())])).is_ok(), "{key}={ok}");

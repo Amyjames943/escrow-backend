@@ -71,6 +71,9 @@ pub struct AlertInputs {
     /// the balance call is also failing (account missing, RPC down) still pages the operator.
     pub relayer_balance_xlm: Option<Result<f64, String>>,
     pub min_relayer_xlm: f64,
+    /// Per-channel balances. Each entry is `(address, Ok(balance_xlm) | Err(reason))`.
+    /// A channel that runs dry is quarantined without a human-facing reason unless it is alerted (#369).
+    pub channel_balances: Vec<(String, Result<f64, String>)>,
     pub latest_ledger: Option<u32>,
     pub now: DateTime<Utc>,
 }
@@ -88,12 +91,17 @@ impl Alert {
     }
 }
 
-/// The alerts that apply right now.
-pub async fn collect_alerts(db: &Db, a: &AlertInputs) -> Result<Vec<Alert>, sqlx::Error> {
+/// Alerts for the relayer and each channel account whose balance is low or unreadable.
+/// Kept free of the database so it can be unit-tested with a fake reader (#369).
+pub fn balance_alerts(
+    relayer: Option<&Result<f64, String>>,
+    min_xlm: f64,
+    channels: &[(String, Result<f64, String>)],
+) -> Vec<Alert> {
     let mut out = vec![];
-    match &a.relayer_balance_xlm {
-        Some(Ok(b)) if *b < a.min_relayer_xlm => {
-            out.push(Alert::new("relayer_balance", format!("Relayer balance low: {b:.2} XLM (alert below {})", a.min_relayer_xlm)));
+    match relayer {
+        Some(Ok(b)) if *b < min_xlm => {
+            out.push(Alert::new("relayer_balance", format!("Relayer balance low: {b:.2} XLM (alert below {min_xlm})")));
         }
         Some(Err(reason)) => {
             // Keyed separately from `relayer_balance` so the cooldown on one does not swallow the
@@ -102,6 +110,30 @@ pub async fn collect_alerts(db: &Db, a: &AlertInputs) -> Result<Vec<Alert>, sqlx
         }
         _ => {}
     }
+    // A dry channel is quarantined and slows payouts; say which account needs funding.
+    for (addr, bal) in channels {
+        match bal {
+            Ok(b) if *b < min_xlm => {
+                out.push(Alert::new(
+                    format!("channel_balance:{addr}"),
+                    format!("Relayer channel {addr} balance low: {b:.2} XLM (alert below {min_xlm})"),
+                ));
+            }
+            Err(reason) => {
+                out.push(Alert::new(
+                    format!("channel_balance_read_failed:{addr}"),
+                    format!("Relayer channel {addr} balance could not be read: {reason}"),
+                ));
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The alerts that apply right now.
+pub async fn collect_alerts(db: &Db, a: &AlertInputs) -> Result<Vec<Alert>, sqlx::Error> {
+    let mut out = balance_alerts(a.relayer_balance_xlm.as_ref(), a.min_relayer_xlm, &a.channel_balances);
     let failed = payouts::count_by_status(&db.pool, &[PayoutStatus::Failed]).await?;
     if failed > 0 {
         out.push(Alert::new("payouts_failed", format!("{failed} payout(s) FAILED and need attention")));
@@ -207,6 +239,56 @@ impl AlertSender {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stand-in for the chain balance reader: scripts Ok/Err per address.
+    struct FakeReader {
+        balances: std::collections::HashMap<String, Result<f64, String>>,
+    }
+
+    impl FakeReader {
+        fn new() -> Self {
+            Self { balances: Default::default() }
+        }
+        fn set_ok(&mut self, addr: &str, xlm: f64) {
+            self.balances.insert(addr.to_string(), Ok(xlm));
+        }
+        fn set_err(&mut self, addr: &str, why: &str) {
+            self.balances.insert(addr.to_string(), Err(why.to_string()));
+        }
+        fn channels(&self) -> Vec<(String, Result<f64, String>)> {
+            self.balances.iter().map(|(a, b)| (a.clone(), b.clone())).collect()
+        }
+    }
+
+    #[test]
+    fn channel_below_threshold_alerts_with_its_address() {
+        let mut r = FakeReader::new();
+        r.set_ok("GCHANNEL1", 12.5);
+        r.set_ok("GCHANNEL2", 80.0);
+        r.set_err("GCHANNEL3", "account missing");
+        let alerts = balance_alerts(Some(&Ok(100.0)), 50.0, &r.channels());
+        assert_eq!(alerts.len(), 2);
+        let low = alerts.iter().find(|a| a.key == "channel_balance:GCHANNEL1").expect("low channel alert");
+        assert!(low.text.contains("GCHANNEL1"), "alert names the address: {}", low.text);
+        assert!(low.text.contains("12.50"), "alert shows the balance: {}", low.text);
+        assert!(alerts.iter().any(|a| a.key == "channel_balance_read_failed:GCHANNEL3"));
+        assert!(!alerts.iter().any(|a| a.key.contains("GCHANNEL2")), "healthy channel stays quiet");
+    }
+
+    #[test]
+    fn relayer_and_channel_balances_are_independent() {
+        let mut r = FakeReader::new();
+        r.set_ok("GCHANNEL1", 1.0);
+        // main relayer healthy, channel dry
+        let alerts = balance_alerts(Some(&Ok(90.0)), 50.0, &r.channels());
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].key, "channel_balance:GCHANNEL1");
+        // main relayer dry, channel healthy
+        r.set_ok("GCHANNEL1", 90.0);
+        let alerts = balance_alerts(Some(&Ok(1.0)), 50.0, &r.channels());
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].key, "relayer_balance");
+    }
 
     #[tokio::test]
     async fn keys_past_their_cooldown_are_pruned() {
