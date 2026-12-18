@@ -196,6 +196,18 @@ pub async fn card_comment<'e>(ex: impl PgExecutor<'e>, id: i64) -> Result<Option
         .flatten())
 }
 
+pub async fn card_body_hash<'e>(ex: impl PgExecutor<'e>, id: i64) -> Result<Option<String>, sqlx::Error> {
+    Ok(sqlx::query_scalar::<_, Option<String>>("SELECT card_body_sha256 FROM bounties WHERE id = $1")
+        .bind(id)
+        .fetch_optional(ex)
+        .await?
+        .flatten())
+}
+
+pub async fn set_card_body_hash<'e>(ex: impl PgExecutor<'e>, id: i64, hash: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE bounties SET card_body_sha256 = $2 WHERE id = $1").bind(id).bind(hash).execute(ex).await.map(|_| ())
+}
+
 /// Serialises card refreshes for one bounty for the rest of the transaction. Without it two concurrent
 /// refreshes would both see "no card yet" and both post one.
 pub async fn lock_card(conn: &mut PgConnection, id: i64) -> Result<(), sqlx::Error> {

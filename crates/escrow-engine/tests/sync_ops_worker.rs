@@ -62,6 +62,14 @@ async fn the_card_is_posted_once_then_edited_in_place_and_the_label_is_set(pool:
     let b = bounties::get(&pool, 4).await.unwrap().unwrap();
     assert_eq!((b.issue_title.as_str(), b.criteria.len(), b.card_comment_id), ("Retry failed HTTP requests", 2, Some(card.id)));
 
+    // #413: a second refresh with nothing changed renders the same body and makes no GitHub call
+    let calls_before = w.gh.calls().len();
+    assert_eq!(refresh_bounty_card(&w.sync(), 4).await.unwrap(), CardOutcome::Unchanged);
+    assert_eq!(w.gh.with(|s| s.edits.len()), 0, "identical body is not re-sent");
+    assert_eq!(w.gh.calls().len() - calls_before, 1, "only the issue read: {:?}", w.gh.calls());
+
+    // a real change edits the card in place
+    bounties::apply_released(&pool, 4, "e9", "txhash", "GWIN", None).await.unwrap();
     assert_eq!(refresh_bounty_card(&w.sync(), 4).await.unwrap(), CardOutcome::Updated);
     assert_eq!(w.gh.comments().len(), 1, "still one card");
     assert_eq!(w.gh.with(|s| s.edits.len()), 1);

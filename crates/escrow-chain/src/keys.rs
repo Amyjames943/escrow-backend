@@ -97,7 +97,9 @@ pub fn verify(address: &str, message: &[u8], signature: &[u8]) -> bool {
     vk.verify_strict(message, &Signature::from_bytes(&sig)).is_ok()
 }
 
-/// Verifies a wallet's SEP-53 `signMessage` result: base64 signature over `sha256("Stellar Signed Message:\n" + message)`.
+/// Verifies a wallet's SEP-53 `signMessage` result: a base64 ed25519 signature over
+/// [`sep53_hash`]`(message)` = `sha256(b"Stellar Signed Message:\n" || utf8(message))`. Only the signature's
+/// surrounding whitespace is trimmed; the message bytes are used exactly as stored.
 pub fn verify_sep53(address: &str, message: &str, signature_b64: &str) -> bool {
     STANDARD.decode(signature_b64.trim()).is_ok_and(|sig| verify(address, &sep53_hash(message), &sig))
 }
@@ -172,6 +174,50 @@ mod tests {
         // signing the raw message without the SEP-53 prefix must NOT verify
         let raw = STANDARD.encode(s.sign(msg.as_bytes()));
         assert!(!verify_sep53(&s.address(), msg, &raw));
+    }
+
+    /// Test vectors. Seed and address from the SEP-53 spec ("Test cases"); the first two and the binary case
+    /// are the spec's own signatures. The rest were produced by `Keypair.signMessage` in js-stellar-sdk 16.4.1
+    /// (the SDK Freighter and the Stellar Wallets Kit build on) and `Keypair.sign_message` in py-stellar-sdk;
+    /// both gave identical bytes (ed25519 is deterministic).
+    const SEP53_SEED: &str = "SAKICEVQLYWGSOJS4WW7HZJWAHZVEEBS527LHK5V4MLJALYKICQCJXMW";
+    const SEP53_ADDR: &str = "GBXFXNDLV4LSWA4VB7YIL5GBD7BVNR22SGBTDKMO2SBZZHDXSKZYCP7L";
+    const SEP53_VECTORS: &[(&str, &str)] = &[
+        ("Hello, World!", "fO5dbYhXUhBMhe6kId/cuVq/AfEnHRHEvsP8vXh03M1uLpi5e46yO2Q8rEBzu3feXQewcQE5GArp88u6ePK6BA=="),
+        ("こんにちは、世界！", "CDU265Xs8y3OWbB/56H9jPgUss5G9A0qFuTqH2zs2YDgTm+++dIfmAEceFqB7bhfN3am59lCtDXrCtwH2k1GBA=="),
+        ("trailing space ", "0Dl5Lsns4CX80rg1PdgI0GrjxMvHTPe+nKN4U6Nv9MYk/zO+oGMxhQnnYuXfeYvBX4UdA6mQeXAEDcKoxqyhAg=="),
+        ("trailing newline\n", "z+MBTjYMU/Sx0fe1U7Rjd3jTQiXV29ONffJ5epxiqJ2o8VFEa+uZjjAoFk8VX9vT1BboZMg0PCRKKvR9trGBAg=="),
+        ("  lead\ttab\r\n", "97o1fVuM6varvqMJ8x3hYHSka0n+ybDmTwTnBZIpIfHR6EjA5kJFzI5oeuWEtg5fm3XKNgPywbRm5fNUdi03DA=="),
+        ("emoji 🔐 \u{e9} (precomposed)", "s3UoTDKyLMXf3kGqjU5M7ysNhPhnSDUInlkOBa+Uq9qcSArfUgBQY60+Qnp9PCkFdKOMhg7e83OQqKpS8WVOAQ=="),
+        ("emoji 🔐 e\u{301} (decomposed)", "oCLc1TMI1BGRdTSzaV+B/korhME7ec+/zX8Y2DJJvHUMWm10madtp2opcJLgKhCV5bONQUnHXv9Hjyz1EpGZDw=="),
+        (
+            "SkillEscrow wallet link\nGitHub: octocat (583231)\nAddress: GBXFXNDLV4LSWA4VB7YIL5GBD7BVNR22SGBTDKMO2SBZZHDXSKZYCP7L\nNonce: 3f9a1c\nExpires: 2026-12-18T12:00:00Z",
+            "1OYt+uETTifF+iuoDV3qIaVe/+G3xNQzw1f7JkOQnmUd7YsILPYPbRacjAze1NSpHME+YtDqMAIY0C7coxBsDQ==",
+        ),
+    ];
+
+    #[test]
+    fn sep53_published_vectors() {
+        let s = Signer::from_secret(SEP53_SEED).unwrap();
+        assert_eq!(s.address(), SEP53_ADDR);
+        for (msg, sig) in SEP53_VECTORS {
+            assert_eq!(STANDARD.encode(s.sign(&sep53_hash(msg))), *sig, "signing {msg:?}");
+            assert!(verify_sep53(SEP53_ADDR, msg, sig), "verifying {msg:?}");
+            // whitespace around the base64 is tolerated, whitespace in the message is not
+            assert!(verify_sep53(SEP53_ADDR, msg, &format!(" {sig}\n")));
+            if msg.trim() != *msg {
+                assert!(!verify_sep53(SEP53_ADDR, msg.trim(), sig), "trimmed {msg:?} must not verify");
+            }
+        }
+        // precomposed vs decomposed é are different bytes, so their signatures are not interchangeable
+        assert!(!verify_sep53(SEP53_ADDR, "emoji 🔐 e\u{301} (decomposed)", SEP53_VECTORS[5].1));
+
+        // the spec's binary case: the message is raw bytes, not UTF-8 text
+        use sha2::{Digest, Sha256};
+        let bytes = STANDARD.decode("2zZDP1sa1BVBfLP7TeeMk3sUbaxAkUhBhDiNdrksaFo=").unwrap();
+        let hash = Sha256::new().chain_update(b"Stellar Signed Message:\n").chain_update(&bytes).finalize();
+        let sig = STANDARD.decode("VA1+7hefNwv2NKScH6n+Sljj15kLAge+M2wE7fzFOf+L0MMbssA1mwfJZRyyrhBORQRle10X1Dxpx+UOI4EbDQ==").unwrap();
+        assert!(verify(SEP53_ADDR, &hash, &sig));
     }
 
     #[test]

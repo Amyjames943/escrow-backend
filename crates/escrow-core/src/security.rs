@@ -78,7 +78,16 @@ pub fn csrf_valid(secret: &str, session_id: &str, given: Option<&str>) -> bool {
 
 const SEP53_PREFIX: &str = "Stellar Signed Message:\n";
 
-/// The 32 bytes a wallet signs for `signMessage` under SEP-53: `sha256(prefix || message)`.
+/// The 32 bytes a wallet signs for `signMessage` under SEP-53. Exactly:
+///
+/// ```text
+/// sha256( b"Stellar Signed Message:\n"   // 24 bytes: 0x53 .. 0x3a 0x0a
+///         || message.as_bytes() )        // the UTF-8 bytes, unmodified
+/// ```
+///
+/// The message is not trimmed, case-folded or Unicode-normalised: a trailing space or newline, `\r\n`
+/// vs `\n`, and precomposed `é` vs `e` + U+0301 each give a different hash. The ed25519 signature
+/// (64 bytes, base64 on the wire) is over these 32 bytes, not over the message itself.
 pub fn sep53_hash(message: &str) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(SEP53_PREFIX.as_bytes());
@@ -153,6 +162,12 @@ mod tests {
         let expected = Sha256::digest(b"Stellar Signed Message:\nhello");
         assert_eq!(sep53_hash("hello").as_slice(), expected.as_slice());
         assert_ne!(sep53_hash("hello"), sep53_hash("hello!"));
+        assert_eq!(SEP53_PREFIX.len(), 24);
+        // no trimming and no normalisation: each variant hashes differently
+        assert_ne!(sep53_hash("hello"), sep53_hash("hello "));
+        assert_ne!(sep53_hash("hello"), sep53_hash("hello\n"));
+        assert_ne!(sep53_hash("a\n"), sep53_hash("a\r\n"));
+        assert_ne!(sep53_hash("\u{e9}"), sep53_hash("e\u{301}"));
     }
 
     #[test]
