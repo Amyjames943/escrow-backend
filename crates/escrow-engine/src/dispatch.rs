@@ -43,13 +43,23 @@ fn parse<T: serde::de::DeserializeOwned>(payload: &Value, what: &str) -> Result<
     serde_json::from_value(payload.clone()).map_err(|e| EngineError::Payload(format!("{what}: {e}")))
 }
 
+fn installation_account(p: &InstallationEvent) -> Result<(&str, &str), EngineError> {
+    let Some(account) = p.installation.account.as_ref() else {
+        return Err(EngineError::Payload("installation: missing account".into()));
+    };
+    if account.login.is_empty() || account.kind.is_empty() {
+        return Err(EngineError::Payload("installation: incomplete account".into()));
+    }
+    Ok((account.login.as_str(), account.kind.as_str()))
+}
+
 pub async fn dispatch_webhook(d: &DispatchDeps, event: &str, payload: &Value) -> Result<String, EngineError> {
     let pool = &d.db.pool;
     match event {
         "installation" => {
             let p: InstallationEvent = parse(payload, "installation")?;
             let id = p.installation.id;
-            let (login, kind) = p.installation.account.as_ref().map_or(("", ""), |a| (a.login.as_str(), a.kind.as_str()));
+            let (login, kind) = installation_account(&p)?;
             match p.action.as_str() {
                 "created" | "unsuspend" | "new_permissions_accepted" => {
                     github::upsert_installation(pool, id, login, kind, None).await?;
@@ -65,7 +75,7 @@ pub async fn dispatch_webhook(d: &DispatchDeps, event: &str, payload: &Value) ->
         }
         "installation_repositories" => {
             let p: InstallationEvent = parse(payload, "installation_repositories")?;
-            let (login, kind) = p.installation.account.as_ref().map_or(("", ""), |a| (a.login.as_str(), a.kind.as_str()));
+            let (login, kind) = installation_account(&p)?;
             github::ensure_installation(pool, p.installation.id, login, kind).await?;
             for r in &p.repositories_added {
                 github::upsert_repo(pool, r.id, p.installation.id, &r.full_name, r.private).await?;
