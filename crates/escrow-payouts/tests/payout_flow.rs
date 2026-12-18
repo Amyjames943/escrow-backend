@@ -296,6 +296,9 @@ async fn a_winner_wallet_equal_to_the_maintainer_fails_the_payout(pool: PgPool) 
     on_merge(&e.d, 4, 7, 900).await.unwrap();
     let p = payouts::for_bounty(&pool, 4).await.unwrap().unwrap();
     assert_eq!((p.status.as_str(), p.last_error.as_deref()), ("FAILED", Some("winner is the maintainer")));
+    let notes = e.notes.all();
+    assert_eq!(notes.len(), 1);
+    assert!(notes[0].contains("No payout will be made") && notes[0].contains("maintainer"), "got: {notes:?}");
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]

@@ -87,13 +87,19 @@ pub(crate) async fn audit_payout_transition(
 /// `payouts::claim_failure_notice` guarantees exactly one claim across concurrent callers.
 const FAILURE_COMMENT: &str =
     "This payout could not be completed and has been flagged for operator attention. No action is needed from you.";
+const MAINTAINER_WINNER_COMMENT: &str =
+    "No payout will be made because the linked wallet matches the bounty maintainer's wallet.";
 
-async fn notify_once_on_fail(d: &PayoutDeps, payout_id: &str, bounty: i64, pr: i32) {
+async fn notify_once_on_fail_with(d: &PayoutDeps, payout_id: &str, bounty: i64, pr: i32, msg: &str) {
     match payouts::claim_failure_notice(&d.db.pool, payout_id).await {
-        Ok(true) => say(d, bounty, pr, FAILURE_COMMENT).await,
+        Ok(true) => say(d, bounty, pr, msg).await,
         Ok(false) => {}
         Err(e) => tracing::warn!(payout = %payout_id, error = %e, "claim_failure_notice failed (best effort)"),
     }
+}
+
+async fn notify_once_on_fail(d: &PayoutDeps, payout_id: &str, bounty: i64, pr: i32) {
+    notify_once_on_fail_with(d, payout_id, bounty, pr, FAILURE_COMMENT).await;
 }
 
 /// A linked PR was merged. First merge wins: one payout per bounty. Re-reads the bounty from the chain first.
@@ -129,7 +135,7 @@ pub async fn advance(d: &PayoutDeps, bounty_id: i64) -> Result<Advance, PayoutEr
     if wallet == chain.maintainer {
         payouts::mark_failed(&d.db.pool, &p.id, "winner is the maintainer", false).await?;
         audit_payout_transition(d, &p.id, &p.status, "FAILED", None, Some("winner is the maintainer")).await;
-        notify_once_on_fail(d, &p.id, bounty_id, p.pr_number).await;
+        notify_once_on_fail_with(d, &p.id, bounty_id, p.pr_number, MAINTAINER_WINNER_COMMENT).await;
         return Ok(Advance::Failed);
     }
     let next = if chain.relayer_allowed { PayoutStatus::Queued } else { PayoutStatus::AwaitingMaintainer };
