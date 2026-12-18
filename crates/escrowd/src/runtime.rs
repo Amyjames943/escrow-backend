@@ -149,6 +149,7 @@ impl Runtime {
             web_url: self.cfg.web_public_url.clone(),
             tokens: self.tokens(),
             explorer_template: self.cfg.explorer_tx_template.clone(),
+            refund_grace: Chrono::hours(72),
         }
     }
 

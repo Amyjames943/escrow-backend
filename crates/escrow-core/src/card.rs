@@ -1,7 +1,7 @@
 //! The bounty card the bot keeps up to date on the issue. Everything that came from a user is escaped.
 
 use crate::{amounts::display, status::BountyStatus};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 
 /// GitHub rejects issue comments longer than this many characters.
 pub const GITHUB_COMMENT_LIMIT: usize = 65_536;
@@ -25,6 +25,7 @@ pub struct CardInput<'a> {
     pub amount: i128,
     pub symbol: &'a str,
     pub deadline: DateTime<Utc>,
+    pub refund_grace: Duration,
     pub relayer_allowed: bool,
     pub criteria: &'a [String],
     pub issue_number: i32,
@@ -91,11 +92,13 @@ fn criteria_lines(criteria: &[String]) -> Vec<String> {
 
 /// Renders the card. With any criteria (any count, any length) the result stays within [`MAX_CARD_CHARS`].
 pub fn render_card(c: &CardInput<'_>) -> String {
+    let refund_opens = c.deadline + c.refund_grace;
     let mut lines = vec![
         format!("### SkillEscrow bounty: {} {} · {}", display(c.amount, 2), c.symbol, badge(c.status)),
         format!(
-            "**Deadline:** {} · **Release on merge:** {}",
-            c.deadline.format("%Y-%m-%d"),
+            "**Deadline:** {} · **Refund opens:** {} · **Release on merge:** {}",
+            c.deadline.format("%Y-%m-%d %H:%M UTC"),
+            refund_opens.format("%Y-%m-%d %H:%M UTC"),
             if c.relayer_allowed { "automatic" } else { "maintainer signs" }
         ),
     ];
@@ -145,6 +148,7 @@ mod tests {
             amount: 50_000_000,
             symbol: "XLM",
             deadline: Utc.with_ymd_and_hms(2026, 11, 17, 12, 0, 0).unwrap(),
+            refund_grace: Duration::hours(72),
             relayer_allowed: true,
             criteria,
             issue_number: 3,
@@ -157,7 +161,7 @@ mod tests {
         let crit = vec!["adds tests".to_string()];
         let card = render_card(&input(BountyStatus::Open, &crit));
         assert!(card.contains("### SkillEscrow bounty: 5.00 XLM · 🟢 Open"));
-        assert!(card.contains("**Deadline:** 2026-11-17 · **Release on merge:** automatic"));
+        assert!(card.contains("**Deadline:** 2026-11-17 12:00 UTC · **Refund opens:** 2026-11-20 12:00 UTC · **Release on merge:** automatic"));
         assert!(card.contains("- adds tests"));
         assert!(card.contains("`Closes #3`"));
         assert!(card.ends_with("[Bounty details](https://app.example/b/4)"));
@@ -169,6 +173,17 @@ mod tests {
         assert!(card.contains("✅ Paid"));
         assert!(!card.contains("How to claim"));
         assert!(!card.contains("Acceptance criteria"));
+    }
+
+    #[test]
+    fn closed_card_matches_snapshot() {
+        let card = render_card(&input(BountyStatus::Released, &[]));
+        let expected = "\
+### SkillEscrow bounty: 5.00 XLM · ✅ Paid
+**Deadline:** 2026-11-17 12:00 UTC · **Refund opens:** 2026-11-20 12:00 UTC · **Release on merge:** automatic
+
+[Bounty details](https://app.example/b/4)";
+        assert_eq!(card, expected);
     }
 
     #[test]
@@ -218,7 +233,7 @@ mod tests {
         let card = render_card(&input(BountyStatus::Open, &crit));
         let expected = "\
 ### SkillEscrow bounty: 5.00 XLM · 🟢 Open
-**Deadline:** 2026-11-17 · **Release on merge:** automatic
+**Deadline:** 2026-11-17 12:00 UTC · **Refund opens:** 2026-11-20 12:00 UTC · **Release on merge:** automatic
 
 **Acceptance criteria**
 - Fix \\&lt;b\\&gt; rendering

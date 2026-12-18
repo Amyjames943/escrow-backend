@@ -58,6 +58,7 @@ pub struct SyncDeps {
     pub tokens: Tokens,
     /// `https://explorer/.../{hash}`
     pub explorer_template: String,
+    pub refund_grace: Duration,
 }
 
 impl SyncDeps {
@@ -106,6 +107,7 @@ pub async fn refresh_bounty_card(d: &SyncDeps, bounty_id: i64) -> Result<CardOut
         amount: b.amount_i128(),
         symbol: &symbol,
         deadline: b.deadline,
+        refund_grace: d.refund_grace,
         relayer_allowed: b.relayer_allowed,
         criteria: &criteria,
         issue_number: b.issue_number,

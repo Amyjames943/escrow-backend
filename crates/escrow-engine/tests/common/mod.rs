@@ -168,6 +168,7 @@ impl World {
             web_url: "https://app.example".into(),
             tokens: Tokens { usdc: TOKEN_USDC.into(), xlm: TOKEN_XLM.into() },
             explorer_template: "https://explorer.example/tx/{hash}".into(),
+            refund_grace: chrono::Duration::hours(72),
         }
     }
 
