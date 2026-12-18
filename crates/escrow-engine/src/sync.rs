@@ -9,6 +9,7 @@ use escrow_core::{
     card::{CardInput, label_for, render_card},
     criteria::parse_criteria,
     fees,
+    security::sha256_hex,
 };
 use escrow_db::{
     Db, audit, bounties, github as gh_repo,
@@ -71,6 +72,8 @@ impl SyncDeps {
 pub enum CardOutcome {
     Posted,
     Updated,
+    /// The card exists and the rendered body is identical to the last one written: no GitHub call made.
+    Unchanged,
     Skipped,
 }
 
@@ -114,12 +117,19 @@ pub async fn refresh_bounty_card(d: &SyncDeps, bounty_id: i64) -> Result<CardOut
         web_url: &d.web_url,
     });
 
+    let body_hash = sha256_hex(&body);
+
     // Short transaction 1: acquire advisory lock, check if card comment exists.
     // If it exists, we'll update it. If not, we'll post a new one.
     let (outcome, existing_cid) = {
         let mut tx = d.db.pool.begin().await?;
         bounties::lock_card(&mut tx, b.id).await?;
         match bounties::card_comment(&mut *tx, b.id).await? {
+            Some(_) if bounties::card_body_hash(&mut *tx, b.id).await?.as_deref() == Some(body_hash.as_str()) => {
+                tx.commit().await?;
+                // the label is derived from status and amount, both rendered in the body, so it is current too
+                return Ok(CardOutcome::Unchanged);
+            }
             Some(cid) => {
                 tx.commit().await?;
                 (CardOutcome::Updated, Some(cid))
@@ -163,6 +173,8 @@ pub async fn refresh_bounty_card(d: &SyncDeps, bounty_id: i64) -> Result<CardOut
     } else {
         d.gh.remove_bounty_label(inst, name, b.issue_number).await?;
     }
+    // recorded last, so a failed label call is retried by the next refresh instead of being skipped
+    bounties::set_card_body_hash(&d.db.pool, b.id, &body_hash).await?;
     Ok(outcome)
 }
 

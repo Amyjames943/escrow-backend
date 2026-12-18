@@ -11,6 +11,7 @@ x-logging: &default-logging
 
 services:
   db:
+    # PostgreSQL 15+ and no extensions; see docs/DEPLOYMENT.md "PostgreSQL requirements and sizing"
     image: postgres:18-alpine
     restart: unless-stopped
     mem_limit: 512m

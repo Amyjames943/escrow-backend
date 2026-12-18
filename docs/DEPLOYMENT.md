@@ -102,6 +102,28 @@ The same `docker compose` flow works on any Linux host with Docker (a small VPS 
 
 If you scale the API (`escrowd serve` ×N) that is fine: sessions, deliveries and jobs live in Postgres. Run **one** worker that holds `RELAYER_SECRET` (the relayer assumes a single signing account); additional workers without the secret can still process the job queue.
 
+## PostgreSQL requirements and sizing
+
+**Version.** PostgreSQL **15 or newer**. CI and `docker-compose.yml` run 18, and the test suite also passes on 16. The schema needs nothing newer than 11, but 14 and older are past community end of life. Managed Postgres (RDS, Cloud SQL, Neon, Supabase and similar) works.
+
+**Extensions.** None. The migrations in `crates/escrow-db/migrations` use only built-in features: B-tree indexes, `CHECK` constraints, `jsonb`, `ON CONFLICT`, `LISTEN/NOTIFY` and advisory locks. There are no trigram (`pg_trgm`), `uuid-ossp`, `pgcrypto` or other `CREATE EXTENSION` statements. `SELECT extname FROM pg_extension` on a migrated database lists only `plpgsql`.
+
+**Privileges.** `escrowd` runs migrations on startup, so the role in `DATABASE_URL` must own the database, or hold `CREATE` on it and on the `public` schema. It does not need `CREATE EXTENSION`, superuser or `CREATEDB`. Only the test suite needs `CREATEDB`, because `#[sqlx::test]` creates a throwaway database per test.
+
+**Connection pooling.** The indexer and the relayer elect a leader with *session* advisory locks, and idle workers wake on `LISTEN`. Connect directly, or through a pooler in **session** mode. With PgBouncer in transaction mode, leader election is unreliable and jobs wait for the 500 ms poll.
+
+**Pool size (`DB_MAX_CONNECTIONS`, per process).** `doctor` warns below `5 + 2 × WORKER_CONCURRENCY`. Starting points:
+
+| Process | Holds | Start with |
+|---|---|---|
+| `escrowd serve` (each replica) | request handlers only | `10` (default) |
+| `escrowd worker`, `WORKER_CONCURRENCY=4` | 2 per job worker, indexer and relayer leader locks (1 each, held), periodic tasks | `13`, plus 1 `LISTEN` connection outside the pool |
+| `escrowd all`, `WORKER_CONCURRENCY=4` | both of the above | `16`, plus 1 `LISTEN` connection |
+
+The server's `max_connections` (default 100) must cover the sum across processes, plus room for migrations and your own `psql`. For example, 3 × `serve` at 10 plus one `worker` at 13+1 needs 44.
+
+**Size.** Data grows slowly. Rows are written per bounty, PR, webhook delivery and job, and finished jobs are purged by the worker's housekeeping. A 1 vCPU / 1 GB instance with 10 GB of storage is plenty to start. The compose file caps Postgres at 512 MB of RAM.
+
 ## Resource limits and log rotation
 
 `docker-compose.yml` sets both log rotation and memory limits on every service so a small single-host VM cannot fill its disk or let a runaway container OOM-kill Postgres:
