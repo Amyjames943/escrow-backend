@@ -161,6 +161,19 @@ impl ReleaseSigner for Relayer {
         Ok(stroops as f64 / 10_000_000.0)
     }
 
+    /// Balances of every channel account, for the low-balance alert. Empty when there are no channels.
+    async fn channel_balances_xlm(&self) -> Vec<(String, Result<f64, ChainError>)> {
+        let Some(pool) = &self.channels else {
+            return vec![];
+        };
+        let mut out = Vec::with_capacity(pool.len());
+        for addr in pool.addresses() {
+            let bal = self.chain.account(&addr).await.map(|(_, stroops)| stroops as f64 / 10_000_000.0);
+            out.push((addr, bal));
+        }
+        out
+    }
+
     fn max_parallel(&self) -> usize {
         self.channels.as_ref().map_or(1, |p| p.len())
     }

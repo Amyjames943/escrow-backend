@@ -165,4 +165,58 @@ mod tests {
         // Month window should start on day 1
         assert_eq!(windows.month_start.day(), 1);
     }
+
+    fn at(y: i32, m: u32, d: u32, h: u32, min: u32, s: u32) -> DateTime<Utc> {
+        chrono::NaiveDate::from_ymd_opt(y, m, d).unwrap().and_hms_opt(h, min, s).unwrap().and_utc()
+    }
+
+    #[test]
+    fn month_and_day_windows_across_boundaries() {
+        // (label, instant, expected today_start, expected today_end,
+        //  expected month_start, expected month_end-as-exclusive)
+        let cases = [
+            ("Jan 31 end of day", at(2025, 1, 31, 23, 59, 59), at(2025, 1, 31, 0, 0, 0), at(2025, 2, 1, 0, 0, 0), at(2025, 1, 1, 0, 0, 0), at(2025, 2, 1, 0, 0, 0)),
+            ("Jan 31 -> Feb 1 midnight", at(2025, 2, 1, 0, 0, 0), at(2025, 2, 1, 0, 0, 0), at(2025, 2, 2, 0, 0, 0), at(2025, 2, 1, 0, 0, 0), at(2025, 3, 1, 0, 0, 0)),
+            ("Feb 28 non-leap end of day", at(2023, 2, 28, 23, 59, 59), at(2023, 2, 28, 0, 0, 0), at(2023, 3, 1, 0, 0, 0), at(2023, 2, 1, 0, 0, 0), at(2023, 3, 1, 0, 0, 0)),
+            ("Feb 28 -> Mar 1 non-leap", at(2023, 3, 1, 0, 0, 0), at(2023, 3, 1, 0, 0, 0), at(2023, 3, 2, 0, 0, 0), at(2023, 3, 1, 0, 0, 0), at(2023, 4, 1, 0, 0, 0)),
+            ("Feb 29 leap end of day", at(2024, 2, 29, 23, 59, 59), at(2024, 2, 29, 0, 0, 0), at(2024, 3, 1, 0, 0, 0), at(2024, 2, 1, 0, 0, 0), at(2024, 3, 1, 0, 0, 0)),
+            ("Feb 29 -> Mar 1 leap", at(2024, 3, 1, 0, 0, 0), at(2024, 3, 1, 0, 0, 0), at(2024, 3, 2, 0, 0, 0), at(2024, 3, 1, 0, 0, 0), at(2024, 4, 1, 0, 0, 0)),
+            ("Apr 30 end of day", at(2025, 4, 30, 23, 59, 59), at(2025, 4, 30, 0, 0, 0), at(2025, 5, 1, 0, 0, 0), at(2025, 4, 1, 0, 0, 0), at(2025, 5, 1, 0, 0, 0)),
+            ("Apr 30 -> May 1 midnight", at(2025, 5, 1, 0, 0, 0), at(2025, 5, 1, 0, 0, 0), at(2025, 5, 2, 0, 0, 0), at(2025, 5, 1, 0, 0, 0), at(2025, 6, 1, 0, 0, 0)),
+            ("Dec 31 end of day", at(2025, 12, 31, 23, 59, 59), at(2025, 12, 31, 0, 0, 0), at(2026, 1, 1, 0, 0, 0), at(2025, 12, 1, 0, 0, 0), at(2026, 1, 1, 0, 0, 0)),
+            ("Dec 31 -> Jan 1 next year", at(2026, 1, 1, 0, 0, 0), at(2026, 1, 1, 0, 0, 0), at(2026, 1, 2, 0, 0, 0), at(2026, 1, 1, 0, 0, 0), at(2026, 2, 1, 0, 0, 0)),
+        ];
+        for (label, now, today_start, today_end, month_start, month_end) in cases {
+            let w = window_times(now);
+            assert_eq!(w.today_start, today_start, "{label}: today_start");
+            assert_eq!(w.today_end, today_end, "{label}: today_end");
+            assert_eq!(w.month_start, month_start, "{label}: month_start");
+            assert_eq!(w.month_end, month_end, "{label}: month_end (exclusive)");
+        }
+    }
+
+    #[test]
+    fn spend_at_window_edges_lands_in_the_right_window() {
+        // 23:59:59 UTC is still today / this month; 00:00:00 UTC rolls to the next window.
+        let late = at(2025, 4, 30, 23, 59, 59);
+        let w = window_times(late);
+        assert!(w.today_start <= late && late < w.today_end, "23:59:59 belongs to today");
+        assert!(w.month_start <= late && late < w.month_end, "23:59:59 on Apr 30 belongs to April");
+
+        let rolled = at(2025, 5, 1, 0, 0, 0);
+        let w = window_times(rolled);
+        assert!(w.today_start <= rolled && rolled < w.today_end, "00:00:00 belongs to the new day");
+        assert!(w.month_start <= rolled && rolled < w.month_end, "00:00:00 on May 1 belongs to May");
+
+        // Year boundary: Dec 31 23:59:59 is December; Jan 1 00:00:00 is next January.
+        let late = at(2025, 12, 31, 23, 59, 59);
+        let w = window_times(late);
+        assert!(w.month_start <= late && late < w.month_end, "23:59:59 on Dec 31 belongs to December");
+
+        let rolled = at(2026, 1, 1, 0, 0, 0);
+        let w = window_times(rolled);
+        assert!(w.month_start <= rolled && rolled < w.month_end, "00:00:00 on Jan 1 belongs to next January");
+        assert_eq!(w.month_start, at(2026, 1, 1, 0, 0, 0));
+        assert_eq!(w.month_end, at(2026, 2, 1, 0, 0, 0));
+    }
 }

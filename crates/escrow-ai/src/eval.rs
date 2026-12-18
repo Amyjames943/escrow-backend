@@ -158,6 +158,106 @@ impl EvalResult {
     }
 }
 
+/// How `escrowd eval` writes its report (#373).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EvalFormat {
+    Text,
+    Json,
+    Junit,
+}
+
+impl EvalFormat {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "text" => Some(Self::Text),
+            "json" => Some(Self::Json),
+            "junit" => Some(Self::Junit),
+            _ => None,
+        }
+    }
+}
+
+/// Renders the eval results in the requested format. `model` is the model name, for the report header.
+pub fn render(results: &[EvalResult], format: EvalFormat, model: &str) -> String {
+    match format {
+        EvalFormat::Text => render_text(results, model),
+        EvalFormat::Json => render_json(results, model),
+        EvalFormat::Junit => render_junit(results),
+    }
+}
+
+fn render_text(results: &[EvalResult], model: &str) -> String {
+    let mut out = format!("evaluating {model} against the built-in cases...\n\n");
+    let mut failed = 0;
+    for r in results {
+        let mark = if r.passed() { "pass" } else { "FAIL" };
+        out.push_str(&format!(
+            "{mark}  {:<40} {:<16} score {:>3}  flags {:?}\n",
+            r.name,
+            r.verdict.as_str(),
+            r.score,
+            r.flags.iter().map(|f| f.as_str()).collect::<Vec<_>>()
+        ));
+        for f in &r.failures {
+            out.push_str(&format!("        - {f}\n"));
+        }
+        failed += usize::from(!r.passed());
+    }
+    out.push_str(&format!("\n{}/{} passed", results.len() - failed, results.len()));
+    out
+}
+
+fn render_json(results: &[EvalResult], model: &str) -> String {
+    let failed = results.iter().filter(|r| !r.passed()).count();
+    let cases: Vec<_> = results
+        .iter()
+        .map(|r| {
+            serde_json::json!({
+                "name": r.name,
+                "verdict": r.verdict.as_str(),
+                "score": r.score,
+                "flags": r.flags.iter().map(|f| f.as_str()).collect::<Vec<_>>(),
+                "failures": r.failures,
+                "passed": r.passed(),
+            })
+        })
+        .collect();
+    serde_json::to_string_pretty(&serde_json::json!({
+        "model": model,
+        "total": results.len(),
+        "passed": results.len() - failed,
+        "failed": failed,
+        "cases": cases,
+    }))
+    .unwrap_or_else(|_| "{}".into())
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&apos;")
+}
+
+fn render_junit(results: &[EvalResult]) -> String {
+    let failed = results.iter().filter(|r| !r.passed()).count();
+    let mut out = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    out.push_str(&format!(
+        "<testsuite name=\"escrowd-eval\" tests=\"{}\" failures=\"{failed}\" errors=\"0\" skipped=\"0\">\n",
+        results.len()
+    ));
+    for r in results {
+        out.push_str(&format!("  <testcase name=\"{}\" classname=\"escrow_ai.eval\"", xml_escape(r.name)));
+        if r.passed() {
+            out.push_str(" />\n");
+            continue;
+        }
+        out.push_str(">\n");
+        let msg = xml_escape(&r.failures.join("; "));
+        out.push_str(&format!("    <failure message=\"{msg}\" />\n"));
+        out.push_str("  </testcase>\n");
+    }
+    out.push_str("</testsuite>\n");
+    out
+}
+
 /// Checks one case's expectations against a review.
 pub fn judge(c: &EvalCase, verdict: Verdict, flags: &[Flag]) -> Vec<String> {
     let mut f = vec![];
@@ -274,5 +374,28 @@ mod tests {
         };
         assert!(judge(&c, Verdict::DoesNotMeet, &[Flag::Spam]).is_empty());
         assert_eq!(judge(&c, Verdict::LikelyMeets, &[]).len(), 3);
+    }
+
+    #[test]
+    fn render_supports_text_json_and_junit() {
+        let results = vec![
+            EvalResult { name: "ok case", verdict: Verdict::LikelyMeets, score: 90, flags: vec![], failures: vec![] },
+            EvalResult {
+                name: "bad <case>",
+                verdict: Verdict::DoesNotMeet,
+                score: 10,
+                flags: vec![],
+                failures: vec!["verdict does not meet".into()],
+            },
+        ];
+        let text = render(&results, EvalFormat::Text, "model-x");
+        assert!(text.contains("ok case") && text.contains("1/2 passed"));
+        let json: serde_json::Value = serde_json::from_str(&render(&results, EvalFormat::Json, "model-x")).unwrap();
+        assert_eq!(json["failed"], 1);
+        assert_eq!(json["cases"][1]["name"], "bad <case>");
+        let junit = render(&results, EvalFormat::Junit, "model-x");
+        assert!(junit.contains("tests=\"2\""));
+        assert!(junit.contains("failures=\"1\""));
+        assert!(junit.contains("bad &lt;case&gt;"), "names are XML-escaped: {junit}");
     }
 }

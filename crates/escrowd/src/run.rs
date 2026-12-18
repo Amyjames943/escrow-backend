@@ -117,30 +117,16 @@ pub async fn reconcile(rt: Runtime, dry_run: bool, apply: bool, json_output: boo
     Ok(())
 }
 
-pub async fn eval(cfg: &Config, filter: Option<&str>) -> Result<()> {
+pub async fn eval(cfg: &Config, format: &str) -> Result<()> {
     let key = cfg.anthropic_api_key.as_deref().context("ANTHROPIC_API_KEY is not set")?;
     let model = AnthropicModel::with_timeout(key, &cfg.ai_model, Duration::from_secs(cfg.ai_timeout_secs));
-    match filter {
-        Some(f) => println!("evaluating {} against cases matching {:?}...\n", cfg.ai_model, f),
-        None => println!("evaluating {} against the built-in cases...\n", cfg.ai_model),
+    let fmt = escrow_ai::eval::EvalFormat::parse(format).ok_or_else(|| anyhow::anyhow!("--format must be text, json, or junit"))?;
+    let results = run_eval(&model).await;
+    print!("{}", escrow_ai::eval::render(&results, fmt, &cfg.ai_model));
+    if fmt == escrow_ai::eval::EvalFormat::Text {
+        println!();
     }
-    let results = run_eval(&model, filter).await;
-    let mut failed = 0;
-    for r in &results {
-        let mark = if r.passed() { "pass" } else { "FAIL" };
-        println!(
-            "{mark}  {:<40} {:<16} score {:>3}  flags {:?}",
-            r.name,
-            r.verdict.as_str(),
-            r.score,
-            r.flags.iter().map(|f| f.as_str()).collect::<Vec<_>>()
-        );
-        for f in &r.failures {
-            println!("        - {f}");
-        }
-        failed += usize::from(!r.passed());
-    }
-    println!("\n{}/{} passed", results.len() - failed, results.len());
+    let failed = results.iter().filter(|r| !r.passed()).count();
     if failed > 0 {
         anyhow::bail!("{failed} case(s) failed");
     }

@@ -264,8 +264,26 @@ pub async fn run_periodic(w: Arc<WorkerDeps>, stop: CancellationToken) {
                     Some(r) => Some(r.balance_xlm().await.map_err(|e| e.to_string())),
                     None => None,
                 };
+                // #369: every channel account is checked too; a dry one is quarantined and stalls payouts.
+                let channel_balances = match &w.relayer {
+                    Some(r) => r
+                        .channel_balances_xlm()
+                        .await
+                        .into_iter()
+                        .map(|(addr, bal)| (addr, bal.map_err(|e| e.to_string())))
+                        .collect(),
+                    None => vec![],
+                };
                 let tip = w.chain.latest_ledger().await.ok();
-                match collect_alerts(&w.db, &AlertInputs { relayer_balance_xlm: balance, min_relayer_xlm: w.min_relayer_xlm, latest_ledger: tip, now: Utc::now() }).await {
+                match collect_alerts(&w.db, &AlertInputs {
+                    relayer_balance_xlm: balance,
+                    min_relayer_xlm: w.min_relayer_xlm,
+                    channel_balances,
+                    latest_ledger: tip,
+                    now: Utc::now(),
+                })
+                .await
+                {
                     Ok(msgs) => { w.alerts.send(&msgs, Instant::now()).await; }
                     Err(e) => tracing::warn!(error = %e, "alert check failed"),
                 }
