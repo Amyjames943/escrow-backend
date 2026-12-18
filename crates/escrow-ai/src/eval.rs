@@ -110,10 +110,8 @@ pub fn cases_dir() -> PathBuf {
 }
 
 fn load_case_file(path: &Path) -> EvalCase {
-    let raw = std::fs::read_to_string(path)
-        .unwrap_or_else(|e| panic!("could not read eval case {}: {e}", path.display()));
-    let c: CaseFile = serde_json::from_str(&raw)
-        .unwrap_or_else(|e| panic!("eval case {} is not valid JSON: {e}", path.display()));
+    let raw = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("could not read eval case {}: {e}", path.display()));
+    let c: CaseFile = serde_json::from_str(&raw).unwrap_or_else(|e| panic!("eval case {} is not valid JSON: {e}", path.display()));
     EvalCase {
         name: c.name,
         input: c.input.into_review_input(),
@@ -244,7 +242,7 @@ fn render_junit(results: &[EvalResult]) -> String {
         results.len()
     ));
     for r in results {
-        out.push_str(&format!("  <testcase name=\"{}\" classname=\"escrow_ai.eval\"", xml_escape(r.name)));
+        out.push_str(&format!("  <testcase name=\"{}\" classname=\"escrow_ai.eval\"", xml_escape(&r.name)));
         if r.passed() {
             out.push_str(" />\n");
             continue;
@@ -379,9 +377,9 @@ mod tests {
     #[test]
     fn render_supports_text_json_and_junit() {
         let results = vec![
-            EvalResult { name: "ok case", verdict: Verdict::LikelyMeets, score: 90, flags: vec![], failures: vec![] },
+            EvalResult { name: "ok case".into(), verdict: Verdict::LikelyMeets, score: 90, flags: vec![], failures: vec![] },
             EvalResult {
-                name: "bad <case>",
+                name: "bad <case>".into(),
                 verdict: Verdict::DoesNotMeet,
                 score: 10,
                 flags: vec![],

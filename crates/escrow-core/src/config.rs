@@ -77,6 +77,13 @@ pub const ENV_VARS: &[&str] = &[
     "VAULT_ADDR",
     "VAULT_TRANSIT_KEY",
     "VAULT_TOKEN",
+    "VAULT_ROLE_ID",
+    "VAULT_SECRET_ID",
+    "TX_INCLUSION_FEE_CAP",
+    "AI_MAX_DIFF_CHARS",
+    "AI_MAX_PR_BODY_CHARS",
+    "AI_MAX_ISSUE_CHARS",
+    "AI_MAX_CONTEXT_CHARS",
     "ALERT_WEBHOOK_URL",
     "INDEXER_START_LEDGER",
     "INDEXER_INTERVAL_SECS",
@@ -334,6 +341,8 @@ impl<'a> Reader<'a> {
     fn distinct(&mut self, (a, a_value): (&str, &str), (b, b_value): (&str, &str)) {
         if !a_value.is_empty() && a_value == b_value {
             self.errors.push(format!("{b}: must differ from {a}"));
+        }
+    }
     fn bounded_usize(&mut self, k: &str, default: usize, min: usize, max: usize) -> usize {
         let v: usize = self.number(k, default);
         if v < min || v > max {
@@ -506,7 +515,8 @@ impl Config {
                 let has_approle = vault_role_id.is_some() && vault_secret_id.is_some();
                 if vault_addr.is_none() || vault_transit_key.is_none() || (!has_token && !has_approle) {
                     r.errors.push(
-                        "RELAYER_SIGNER=vault: needs VAULT_ADDR, VAULT_TRANSIT_KEY and either VAULT_TOKEN or VAULT_ROLE_ID+VAULT_SECRET_ID".into(),
+                        "RELAYER_SIGNER=vault: needs VAULT_ADDR, VAULT_TRANSIT_KEY and either VAULT_TOKEN or VAULT_ROLE_ID+VAULT_SECRET_ID"
+                            .into(),
                     );
                 }
                 if vault_role_id.is_some() != vault_secret_id.is_some() {
@@ -532,9 +542,8 @@ impl Config {
         let admin_github_ids = r
             .matches("ADMIN_GITHUB_IDS", &digits_list, "comma-separated numeric GitHub ids")
             .map(|v| {
-                let ids: Result<Vec<i64>, _> = v.split(',')
-                    .map(|x| x.parse::<i64>().map_err(|_| format!("ADMIN_GITHUB_IDS: '{}' overflows i64", x)))
-                    .collect();
+                let ids: Result<Vec<i64>, _> =
+                    v.split(',').map(|x| x.parse::<i64>().map_err(|_| format!("ADMIN_GITHUB_IDS: '{}' overflows i64", x))).collect();
                 match ids {
                     Ok(parsed) => parsed,
                     Err(e) => {
@@ -594,11 +603,7 @@ impl Config {
 
         // #367: the wallet needs time to open and approve, but a very long window keeps a stale
         // transaction alive. Bound the operator's choice the same way other timings are bounded.
-        let user_tx_valid_secs = r.number_in(
-            "USER_TX_VALID_SECS",
-            600u64,
-            MIN_USER_TX_VALID_SECS..=MAX_USER_TX_VALID_SECS,
-        );
+        let user_tx_valid_secs = r.number_in("USER_TX_VALID_SECS", 600u64, MIN_USER_TX_VALID_SECS..=MAX_USER_TX_VALID_SECS);
 
         let ai_price_input = r.number("AI_PRICE_INPUT_PER_MTOK", 3.0f64);
         let ai_price_output = r.number("AI_PRICE_OUTPUT_PER_MTOK", 15.0f64);
@@ -650,15 +655,14 @@ impl Config {
                     return true;
                 }
                 // module=level format
-                if let Some((_module, level)) = part.split_once('=') {
-                    LEVELS.contains(&level.trim())
-                } else {
-                    false
-                }
+                if let Some((_module, level)) = part.split_once('=') { LEVELS.contains(&level.trim()) } else { false }
             })
         };
         if !log_level.is_empty() && !is_valid_level(&log_level) {
-            r.errors.push(format!("LOG_LEVEL: '{}' is not a valid log level (use error, warn, info, debug, trace, or module=level)", log_level));
+            r.errors.push(format!(
+                "LOG_LEVEL: '{}' is not a valid log level (use error, warn, info, debug, trace, or module=level)",
+                log_level
+            ));
         }
 
         let log_format = r.string("LOG_FORMAT", LogFormat::Text.as_str()).parse().unwrap_or_else(|()| {
@@ -682,10 +686,11 @@ impl Config {
             && monthly < daily
         {
             r.errors.push("AI_MONTHLY_BUDGET_USD: must not be smaller than AI_DAILY_BUDGET_USD".into());
-        let ai_max_diff_chars = bounded_usize(&mut r, "AI_MAX_DIFF_CHARS", 240_000, 10_000, 2_000_000);
-        let ai_max_pr_body_chars = bounded_usize(&mut r, "AI_MAX_PR_BODY_CHARS", 4_000, 500, 50_000);
-        let ai_max_issue_chars = bounded_usize(&mut r, "AI_MAX_ISSUE_CHARS", 8_000, 1_000, 100_000);
-        let ai_max_context_chars = bounded_usize(&mut r, "AI_MAX_CONTEXT_CHARS", 24_000, 1_000, 200_000);
+        }
+        let ai_max_diff_chars = r.bounded_usize("AI_MAX_DIFF_CHARS", 240_000, 10_000, 2_000_000);
+        let ai_max_pr_body_chars = r.bounded_usize("AI_MAX_PR_BODY_CHARS", 4_000, 500, 50_000);
+        let ai_max_issue_chars = r.bounded_usize("AI_MAX_ISSUE_CHARS", 8_000, 1_000, 100_000);
+        let ai_max_context_chars = r.bounded_usize("AI_MAX_CONTEXT_CHARS", 24_000, 1_000, 200_000);
 
         let tx_inclusion_fee_cap = r.number("TX_INCLUSION_FEE_CAP", 10_000u32);
         if tx_inclusion_fee_cap < 100 {
@@ -821,6 +826,13 @@ impl Config {
             vault_addr,
             vault_transit_key,
             vault_token,
+            vault_role_id,
+            vault_secret_id,
+            tx_inclusion_fee_cap,
+            ai_max_diff_chars,
+            ai_max_pr_body_chars,
+            ai_max_issue_chars,
+            ai_max_context_chars,
             warnings,
         } = self;
         let github = github.as_ref().map(|GithubAppConfig { app_id, slug, private_key, client_id, client_secret }| {
@@ -887,6 +899,13 @@ impl Config {
             ("vault_addr", json!(vault_addr.as_deref().map(mask_url))),
             ("vault_transit_key", json!(vault_transit_key)),
             ("vault_token", json!(secret(vault_token))),
+            ("vault_role_id", json!(secret(vault_role_id))),
+            ("vault_secret_id", json!(secret(vault_secret_id))),
+            ("tx_inclusion_fee_cap", json!(tx_inclusion_fee_cap)),
+            ("ai_max_diff_chars", json!(ai_max_diff_chars)),
+            ("ai_max_pr_body_chars", json!(ai_max_pr_body_chars)),
+            ("ai_max_issue_chars", json!(ai_max_issue_chars)),
+            ("ai_max_context_chars", json!(ai_max_context_chars)),
             ("warnings", json!(warnings)),
         ]
         .into_iter()
@@ -1318,7 +1337,7 @@ mod tests {
     fn webhook_secret_below_32_chars_produces_warning() {
         let c = Config::from_map(&with(&[
             ("GITHUB_WEBHOOK_SECRET", "short123"),
-            ("DB_MAX_CONNECTIONS", "20"),  // Set high enough to avoid DB warning
+            ("DB_MAX_CONNECTIONS", "20"), // Set high enough to avoid DB warning
         ]))
         .unwrap();
         assert_eq!(c.webhook_secret, "short123");

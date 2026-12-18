@@ -110,6 +110,7 @@ fn env_with_lag(pool: PgPool, with_login: bool, admins: Vec<i64>, check_indexer_
     Env { app: router(state), db, chain, txb, login }
 }
 
+#[derive(Debug)]
 struct Resp {
     status: StatusCode,
     headers: axum::http::HeaderMap,
@@ -356,6 +357,15 @@ async fn a_bounty_detail_includes_prs_reviews_and_payouts(pool: PgPool) {
     );
     assert_eq!(r.body["prs"][0]["reviews"][0]["score"], 90);
     assert_eq!(r.body["payouts"][0]["status"], "PENDING_WALLET");
+    // #407: stable labels next to the raw statuses
+    assert_eq!(
+        (r.body["status"].as_str(), r.body["statusLabel"].as_str(), r.body["statusKind"].as_str()),
+        (Some("OPEN"), Some("Open"), Some("active"))
+    );
+    assert_eq!(
+        (r.body["payouts"][0]["statusLabel"].as_str(), r.body["payouts"][0]["statusKind"].as_str()),
+        (Some("Waiting for wallet"), Some("pending"))
+    );
     assert!(r.body.get("lastEventId").is_none());
     assert_eq!(get(&e, "/bounties/999").await.status, StatusCode::NOT_FOUND);
     assert_eq!(get(&e, "/bounties/999").await.headers["cache-control"], "no-store");
@@ -465,6 +475,24 @@ async fn metrics_are_prometheus_text_and_can_require_a_token(pool: PgPool) {
         m.text
     );
     assert!(m.headers["content-type"].to_str().unwrap().starts_with("text/plain"));
+    let build = format!(
+        "skillescrow_build_info{{version=\"{}\",commit=\"{}\"}} 1",
+        escrow_api::build_info::VERSION,
+        escrow_api::build_info::COMMIT
+    );
+    assert!(m.text.contains(&build), "{}", m.text);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn version_reports_the_running_build(pool: PgPool) {
+    let e = env(pool, false, vec![]);
+    let r = get(&e, "/version").await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["version"], env!("CARGO_PKG_VERSION"));
+    let commit = r.body["commit"].as_str().unwrap();
+    assert!(commit == "unknown" || (commit.len() >= 7 && commit.bytes().all(|b| b.is_ascii_hexdigit())), "{commit}");
+    let built = r.body["builtAt"].as_str().unwrap();
+    assert!(chrono::DateTime::parse_from_rfc3339(built).is_ok(), "{built}");
 }
 
 // ================= sign-in =================
@@ -895,7 +923,7 @@ async fn a_renamed_repository_shows_its_new_issue_urls_on_the_detail_and_earning
         (Some("https://github.com/acme/gadgets/issues/3"), Some("acme/gadgets"))
     );
     let earnings = call(&e.app, Method::GET, "/me/earnings", &contributor.hdrs(false), None).await;
-    assert_eq!(earnings.body[0]["bounty"]["issueUrl"], "https://github.com/acme/gadgets/issues/3");
+    assert_eq!(earnings.body["items"][0]["bounty"]["issueUrl"], "https://github.com/acme/gadgets/issues/3");
     let listed = get(&e, "/bounties").await;
     assert_eq!(listed.body["items"][0]["issueUrl"], "https://github.com/acme/gadgets/issues/3");
 }
@@ -1454,7 +1482,7 @@ async fn reconcile_confirms_a_payout_whose_release_landed(pool: PgPool) {
     fund(&e, 4, 3).await;
     let admin = signed_in(&e, 1, "arb", None, true).await;
     let p = payouts::create_pending(&pool, 4, 7, 900).await.unwrap().unwrap();
-    payouts::release_from_pending(&pool, &p.id, "QUEUED", "GWIN").await.unwrap();
+    payouts::release_from_pending(&pool, &p.id, PayoutStatus::Queued, "GWIN").await.unwrap();
     payouts::mark_submitted(&pool, &p.id, "landedhash").await.unwrap();
     payouts::mark_failed(&pool, &p.id, "transaction failed on chain", false).await.unwrap();
     // chain says it actually landed to GWIN
@@ -1470,10 +1498,7 @@ async fn reconcile_confirms_a_payout_whose_release_landed(pool: PgPool) {
     assert_eq!((row.status.as_str(), row.tx_hash.as_deref()), ("CONFIRMED", Some("landedhash")));
 
     // audit-logged
-    assert!(
-        escrow_db::audit::exists(&pool, "payout.reconcile", &format!("payout:{}", p.id)).await.unwrap(),
-        "reconcile audit entry"
-    );
+    assert!(escrow_db::audit::exists(&pool, "payout.reconcile", &format!("payout:{}", p.id)).await.unwrap(), "reconcile audit entry");
 }
 
 /// #104: tx is gone and the bounty is still OPEN → requeue (hash cleared, status QUEUED).
@@ -1483,7 +1508,7 @@ async fn reconcile_requeues_when_the_bounty_is_still_open(pool: PgPool) {
     fund(&e, 4, 3).await;
     let admin = signed_in(&e, 1, "arb", None, true).await;
     let p = payouts::create_pending(&pool, 4, 7, 900).await.unwrap().unwrap();
-    payouts::release_from_pending(&pool, &p.id, "QUEUED", "GWIN").await.unwrap();
+    payouts::release_from_pending(&pool, &p.id, PayoutStatus::Queued, "GWIN").await.unwrap();
     payouts::mark_submitted(&pool, &p.id, "expiredhash").await.unwrap();
     payouts::mark_failed(&pool, &p.id, "transaction expired", false).await.unwrap();
     // chain is still Open (the tx was never seen)
@@ -1505,7 +1530,7 @@ async fn reconcile_reports_when_the_bounty_is_no_longer_ours_to_release(pool: Pg
     fund(&e, 4, 3).await;
     let admin = signed_in(&e, 1, "arb", None, true).await;
     let p = payouts::create_pending(&pool, 4, 7, 900).await.unwrap().unwrap();
-    payouts::release_from_pending(&pool, &p.id, "QUEUED", "GWIN").await.unwrap();
+    payouts::release_from_pending(&pool, &p.id, PayoutStatus::Queued, "GWIN").await.unwrap();
     payouts::mark_submitted(&pool, &p.id, "stalehash").await.unwrap();
     payouts::mark_failed(&pool, &p.id, "transaction failed on chain", false).await.unwrap();
     e.chain.set_status(4, BountyStatus::Refunded);

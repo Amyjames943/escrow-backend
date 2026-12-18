@@ -67,6 +67,9 @@ Secrets never appear in logs or `Debug` output.
 | `VAULT_ADDR` | none | Vault server address, for `RELAYER_SIGNER=vault`. |
 | `VAULT_TRANSIT_KEY` | none | Name of the Vault Transit key. |
 | `VAULT_TOKEN` | none | Vault token. Secret. |
+| `VAULT_ROLE_ID` | none | AppRole role id, used instead of `VAULT_TOKEN` to log in (`auth/approle/login`). Set together with `VAULT_SECRET_ID`. Secret. |
+| `VAULT_SECRET_ID` | none | AppRole secret id. Set together with `VAULT_ROLE_ID`. Secret. |
+| `TX_INCLUSION_FEE_CAP` | `10000` | Highest inclusion fee the relayer bids, in stroops. The bid follows the network's recent fee percentiles up to this cap. At least `100`. |
 | `RELAYER_CONFIRM_WAIT_SECS` | `60` | How long the relayer waits for a submitted release to confirm, in seconds. Must be `1`..=`120` (the submit-validity window). Raise on congested networks; tests use a few milliseconds. |
 | `USER_TX_VALID_SECS` | `600` | How long a wallet-signed transaction (fund, release, refund, …) stays valid, in seconds. Must be `30`..=`3600`. Shorten on mainnet if wallets should not leave unsigned transactions open. |
 | `ALERT_WEBHOOK_URL` | none | Receives `{ "text": "SkillEscrow: …" }` for each alert (Slack-compatible), each distinct message at most once an hour. **Must be a valid `https://` URL** (except on `STELLAR_NETWORK=local` where `http://` is accepted). Validated at start-up; malformed URLs cause a configuration error. |
@@ -87,6 +90,10 @@ Needs the GitHub App **and** a key; otherwise reviews are off. It never affects 
 | `AI_PRICE_OUTPUT_PER_MTOK` | `15.0` | Cost in USD per million output tokens. Used to compute spend per review and enforce budgets. |
 | `AI_DAILY_BUDGET_USD` | none | Optional daily spend limit in USD. When reached, reviews are skipped for the rest of the day and a comment is posted once per PR. A finite number, `0` or more; anything else is a start-up error. |
 | `AI_MONTHLY_BUDGET_USD` | none | Optional monthly spend limit in USD. Tracked alongside daily limit. Same format, and not smaller than `AI_DAILY_BUDGET_USD` when both are set. |
+| `AI_MAX_DIFF_CHARS` | `240000` | Longest PR diff sent for review, in characters; the rest is cut. `10000`–`2000000`. |
+| `AI_MAX_PR_BODY_CHARS` | `4000` | Longest PR description sent for review. `500`–`50000`. |
+| `AI_MAX_ISSUE_CHARS` | `8000` | Longest issue body sent for review. `1000`–`100000`. |
+| `AI_MAX_CONTEXT_CHARS` | `24000` | Longest repository context sent for review. `1000`–`200000`. |
 | `REVIEW_DEBOUNCE_SECS` | `300` | Quiet period after a push before reviewing, so a burst costs one review. `0`–`3600` seconds. |
 
 ## Worker

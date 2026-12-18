@@ -301,10 +301,7 @@ mod tests {
         let d = build_diff(&[file("a.rs", Some(&"y".repeat(50))), file("b.rs", Some("+small"))], limits.max_diff_chars);
         assert!(d.truncated);
         assert!(d.excluded.iter().any(|e| e.contains("40 chars")));
-        let i = ReviewInput {
-            files: vec![file("a.rs", Some(&"y".repeat(50))), file("b.rs", Some("+small"))],
-            ..Default::default()
-        };
+        let i = ReviewInput { files: vec![file("a.rs", Some(&"y".repeat(50))), file("b.rs", Some("+small"))], ..Default::default() };
         let p = build_user_prompt_with(&i, limits);
         assert!(p.truncated);
         assert!(p.text.contains("40 chars"), "the truncation notice states the limit used");
@@ -338,17 +335,8 @@ mod tests {
 
     #[test]
     fn small_body_limits_clip_and_name_the_limit() {
-        let limits = SizeLimits {
-            max_diff_chars: 1_000,
-            max_pr_body_chars: 20,
-            max_issue_chars: 10,
-            max_context_chars: 100,
-        };
-        let i = ReviewInput {
-            issue_body: "i".repeat(50),
-            pr_body: "p".repeat(50),
-            ..Default::default()
-        };
+        let limits = SizeLimits { max_diff_chars: 1_000, max_pr_body_chars: 20, max_issue_chars: 10, max_context_chars: 100 };
+        let i = ReviewInput { issue_body: "i".repeat(50), pr_body: "p".repeat(50), ..Default::default() };
         let p = build_user_prompt_with(&i, limits).text;
         assert!(p.contains("[truncated at 10 chars]"), "{p}");
         assert!(p.contains("[truncated at 20 chars]"), "{p}");

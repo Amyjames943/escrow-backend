@@ -161,7 +161,9 @@ mod tests {
         let crit = vec!["adds tests".to_string()];
         let card = render_card(&input(BountyStatus::Open, &crit));
         assert!(card.contains("### SkillEscrow bounty: 5.00 XLM · 🟢 Open"));
-        assert!(card.contains("**Deadline:** 2026-11-17 12:00 UTC · **Refund opens:** 2026-11-20 12:00 UTC · **Release on merge:** automatic"));
+        assert!(
+            card.contains("**Deadline:** 2026-11-17 12:00 UTC · **Refund opens:** 2026-11-20 12:00 UTC · **Release on merge:** automatic")
+        );
         assert!(card.contains("- adds tests"));
         assert!(card.contains("`Closes #3`"));
         assert!(card.ends_with("[Bounty details](https://app.example/b/4)"));

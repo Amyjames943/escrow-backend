@@ -30,7 +30,7 @@ curl 'localhost:3001/bounties?sort=highest&limit=2'
 }
 ```
 
-Filters: `status` (default `OPEN`), `token`, `minAmount`, `q` (title or repository, case-insensitive, wildcards are literal), `sort` (`newest` | `highest` | `ending`), `limit` (1–50), `cursor` (the previous `nextCursor`). Pagination is stable under ties. `GET /bounties/{id}` adds the pull requests (each with its latest AI review) and the payouts. `GET /config` returns the fee, grace and durations read live from the contract plus the arbiter's address; `GET /stats` returns headline numbers; `GET /users/{login}` is a contributor's public record (confirmed payouts only, each verifiable on chain by its `txHash`). Its `paid` list and `GET /me/earnings` (`{ items, nextCursor }`) page the same way: newest first, `limit` (1–50, default 20) and `cursor` (the previous `nextCursor`).
+Filters: `status` (default `OPEN`), `token`, `minAmount`, `q` (title or repository, case-insensitive, wildcards are literal), `sort` (`newest` | `highest` | `ending`), `limit` (1–50), `cursor` (the previous `nextCursor`). Pagination is stable under ties. `GET /bounties/{id}` adds the pull requests (each with its latest AI review) and the payouts. The bounty and each payout carry a stable `statusLabel` and `statusKind` (`pending` | `active` | `success` | `warning` | `error`); see `docs/openapi.yaml` for every value. `GET /config` returns the fee, grace and durations read live from the contract plus the arbiter's address; `GET /stats` returns headline numbers; `GET /users/{login}` is a contributor's public record (confirmed payouts only, each verifiable on chain by its `txHash`). Its `paid` list and `GET /me/earnings` (`{ items, nextCursor }`) page the same way: newest first, `limit` (1–50, default 20) and `cursor` (the previous `nextCursor`).
 
 ## Signing in
 
@@ -111,6 +111,7 @@ GET  /admin/status
 
 ## Operations
 
+- `GET /version`: `{ version, commit, builtAt }` for the running build. The same values are on `/metrics` as `skillescrow_build_info{version,commit} 1`.
 - `GET /health`: `{ ok, db, rpc, indexerLagLedgers, deadJobs }`. `503` when the database or RPC is unreachable or the indexer is more than 60 ledgers behind.
 - `GET /metrics`: Prometheus text. Counters for requests, 5xx, rate-limited requests, webhooks accepted / duplicate / rejected, sign-ins, wallets linked; gauges for bounties, payouts and jobs by status, the indexer's ledger and `skillescrow_metrics_db_up` (`1` when those queries succeeded, `0` and a warn log when the database failed). By default `METRICS_TOKEN` is unset and `/metrics` is public; set it to require `Authorization: Bearer …`. It is required on mainnet.
   - Background jobs, totalled across workers: the histogram `skillescrow_job_duration_seconds{kind,outcome}` (`outcome` is `success`, `retry` or `dead`) with buckets from 0.1 s to 300 s, the counter `skillescrow_job_retries_total{kind}`, and the gauge `skillescrow_dead_jobs{kind}` (dead jobs currently in the queue). A kind appears after its first run.

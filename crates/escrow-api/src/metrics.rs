@@ -35,6 +35,13 @@ impl Metrics {
 
     pub async fn render(&self, db: &Db) -> String {
         let mut out = String::new();
+        {
+            use crate::build_info::{COMMIT, VERSION};
+            let _ = writeln!(
+                out,
+                "# HELP skillescrow_build_info Running build; the value is always 1\n# TYPE skillescrow_build_info gauge\nskillescrow_build_info{{version=\"{VERSION}\",commit=\"{COMMIT}\"}} 1"
+            );
+        }
         let mut counter = |name: &str, help: &str, v: u64| {
             let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} counter\n{name} {v}");
         };
@@ -102,15 +109,19 @@ impl Metrics {
                 None
             }
         };
-        let audit_ok = match sqlx::query_scalar::<_, String>("SELECT status FROM audit_verification_results ORDER BY verified_at DESC LIMIT 1").fetch_optional(&db.pool).await {
-            Ok(Some(status)) => i64::from(status == "ok"),
-            Ok(None) => -1,
-            Err(e) => {
-                tracing::warn!(error = %e, query = "audit_verification", "metrics database query failed");
-                db_ok = false;
-                -1
-            }
-        };
+        let audit_ok =
+            match sqlx::query_scalar::<_, String>("SELECT status FROM audit_verification_results ORDER BY verified_at DESC LIMIT 1")
+                .fetch_optional(&db.pool)
+                .await
+            {
+                Ok(Some(status)) => i64::from(status == "ok"),
+                Ok(None) => -1,
+                Err(e) => {
+                    tracing::warn!(error = %e, query = "audit_verification", "metrics database query failed");
+                    db_ok = false;
+                    -1
+                }
+            };
 
         let mut gauge = |name: &str, help: &str, rows: Vec<(String, i64)>| {
             let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} gauge");
@@ -128,7 +139,11 @@ impl Metrics {
             lag.map(|l: i64| vec![(String::new(), l)]).unwrap_or_default(),
         );
         if audit_ok >= 0 {
-            gauge("skillescrow_audit_chain_ok", "Whether the audit chain verification passed (1=ok, 0=failed, -1=never_run)", vec![(String::new(), audit_ok)]);
+            gauge(
+                "skillescrow_audit_chain_ok",
+                "Whether the audit chain verification passed (1=ok, 0=failed, -1=never_run)",
+                vec![(String::new(), audit_ok)],
+            );
         }
         // save this process's own counts first, so the totals read below include them
         let rpc = match flush_rpc_metrics(db).await {

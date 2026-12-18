@@ -87,7 +87,8 @@ pub async fn reconcile(rt: Runtime, dry_run: bool, apply: bool, json_output: boo
     if dry_run && apply {
         anyhow::bail!("--dry-run and --apply are mutually exclusive");
     }
-    let changes = escrow_engine::reconcile::reconcile_bounties(&rt.db, &rt.chain, dry_run || !apply).await.map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    let changes =
+        escrow_engine::reconcile::reconcile_bounties(&rt.db, &rt.chain, dry_run || !apply).await.map_err(|e| anyhow::anyhow!("{e:?}"))?;
 
     if json_output {
         println!("{}", serde_json::to_string_pretty(&changes)?);
@@ -107,7 +108,9 @@ pub async fn reconcile(rt: Runtime, dry_run: bool, apply: bool, json_output: boo
     }
 
     if apply {
-        escrow_engine::reconcile::record_reconciliation_audit(&rt.db, &changes, &format!("escrowd:reconcile")).await.map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        escrow_engine::reconcile::record_reconciliation_audit(&rt.db, &changes, "escrowd:reconcile")
+            .await
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
         println!("changes applied and recorded in audit log");
     } else if !dry_run {
         println!("dry-run only; use --apply to make changes");
@@ -121,7 +124,7 @@ pub async fn eval(cfg: &Config, format: &str) -> Result<()> {
     let key = cfg.anthropic_api_key.as_deref().context("ANTHROPIC_API_KEY is not set")?;
     let model = AnthropicModel::with_timeout(key, &cfg.ai_model, Duration::from_secs(cfg.ai_timeout_secs));
     let fmt = escrow_ai::eval::EvalFormat::parse(format).ok_or_else(|| anyhow::anyhow!("--format must be text, json, or junit"))?;
-    let results = run_eval(&model).await;
+    let results = run_eval(&model, None).await;
     print!("{}", escrow_ai::eval::render(&results, fmt, &cfg.ai_model));
     if fmt == escrow_ai::eval::EvalFormat::Text {
         println!();

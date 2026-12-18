@@ -5,7 +5,10 @@ use crate::{
     events::{RawEvent, cursor_ledger},
     keys,
     ports::{ChainReader, EventSource, TxBuilder},
-    rpc::{EventsWire, GetTxWire, LatestLedgerWire, LedgerEntriesWire, RetryPolicy, RpcClient, SendWire, SimulateWire, SimulationOk, describe_tx_error},
+    rpc::{
+        EventsWire, GetTxWire, LatestLedgerWire, LedgerEntriesWire, RetryPolicy, RpcClient, SendWire, SimulateWire, SimulationOk,
+        describe_tx_error,
+    },
     scval, tx,
     types::{BuiltTx, ChainBounty, ContractConfig, EventsPage, FundParams, TxOutcome},
 };
@@ -106,8 +109,10 @@ impl SorobanChain {
         let key = LedgerKey::Account(LedgerKeyAccount {
             account_id: AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(keys::account_bytes(address)?))),
         });
-        let wire: LedgerEntriesWire =
-            self.rpc.call("getLedgerEntries", json!({ "keys": [key.to_xdr_base64(Limits::none())?] }), Some(RetryPolicy::DEFAULT_READ)).await?;
+        let wire: LedgerEntriesWire = self
+            .rpc
+            .call("getLedgerEntries", json!({ "keys": [key.to_xdr_base64(Limits::none())?] }), Some(RetryPolicy::DEFAULT_READ))
+            .await?;
         let entry = wire
             .entries
             .and_then(|e| e.into_iter().next())
@@ -126,7 +131,8 @@ impl SorobanChain {
     /// Builds, simulates and assembles a call for `source` to sign. Returns the unsigned envelope as base64.
     async fn prepare(&self, source: &str, function: &str, args: Vec<ScVal>) -> Result<BuiltTx, ChainError> {
         let (seq, _) = self.account(source).await?;
-        let t = tx::invoke_tx(keys::account_bytes(source)?, seq + 1, self.contract, function, args, tx::now_secs() + self.user_tx_valid_secs)?;
+        let t =
+            tx::invoke_tx(keys::account_bytes(source)?, seq + 1, self.contract, function, args, tx::now_secs() + self.user_tx_valid_secs)?;
         let sim = self.simulate(&t).await?;
         let built = tx::assemble(t, &sim)?;
         let valid_until = tx::max_time(&built).ok_or_else(|| ChainError::Decode("prepared transaction has no time bound".into()))?;

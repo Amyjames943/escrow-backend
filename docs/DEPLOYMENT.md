@@ -151,6 +151,53 @@ services:
 
 Apply changes with `docker compose up -d`.
 
+## Load testing
+
+`scripts/loadtest/` measures how many requests per second the public read endpoints sustain:
+`GET /bounties` (list, with a mix of sorts and filters) and `GET /bounties/{id}` (detail), split
+60/40 the way the web app browses and then polls a bounty.
+
+**Target:** p95 under **200 ms** for list and under **100 ms** for detail, with under 1% errors and no
+dropped requests. The script's k6 thresholds enforce it, so a run that misses it exits non-zero.
+
+```bash
+# 1. A throwaway database, migrated and seeded (the seed refuses a database that already has bounties)
+DATABASE_URL=postgres://.../loadtest escrowd migrate
+psql postgres://.../loadtest -v ON_ERROR_STOP=1 -f scripts/loadtest/seed.sql
+
+# 2. The API on that database. TRUST_PROXY=1 lets the script's random X-Forwarded-For spread requests
+#    over many addresses; without it the per-address limit (300/min) answers 429 almost at once.
+DATABASE_URL=postgres://.../loadtest TRUST_PROXY=1 PORT=3901 LOG_LEVEL=warn escrowd serve
+
+# 3. The load (RATE in requests per second, DURATION, BASE_URL)
+k6 run -e BASE_URL=http://localhost:3901 -e RATE=100 -e DURATION=60s scripts/loadtest/public-read.js
+```
+
+The seed is 20 repositories, 10 000 bounties (70% open), 20 000 linked PRs each with an AI review, and
+1 000 confirmed payouts.
+
+### Reference results
+
+Machine: a 2016 laptop, Intel Core i5-6300U (2 cores / 4 threads, 2.4 GHz), 8 GB RAM. The release
+build of `escrowd serve`, PostgreSQL 18 (Docker, default settings) and k6 all ran on that one machine,
+alongside a desktop session, so they competed for the same CPU. Default `DB_MAX_CONNECTIONS=10` unless
+noted. 30 s runs (60 s for the 200 rps row), commit `b629db5`, December 2026.
+
+| Offered rate | Served | List p95 | Detail p95 | Errors | Dropped | Meets target |
+|---|---|---|---|---|---|---|
+| 50 rps | 50 rps | 105 ms | 74 ms | 0% | 0 | yes |
+| 100 rps | 100 rps | 80 ms | 84 ms | 0% | 0 | **yes** |
+| 125 rps | 120 rps | 355 ms | 913 ms | 0% | 63 | no |
+| 150 rps, `DB_MAX_CONNECTIONS=20` | 148 rps | 316 ms | 778 ms | 0% | 63 | no |
+| 200 rps | 172 rps | 1.22 s | 4.85 s | 0% | 1 403 | no |
+
+With no load, a single detail request takes about 25 ms and a list request about 45 ms. **About 100 rps
+is the baseline** for a small instance. Past that, requests queue: a detail is about six sequential
+queries, so the connection pool and the CPU saturate first, and latency climbs while the error rate
+stays at zero. A larger pool alone helps little when Postgres shares the CPU. Give Postgres its own
+cores, or add `escrowd serve` replicas (see "Any other server"), before raising `DB_MAX_CONNECTIONS`.
+Rerun the script on your own hardware before trusting these numbers for capacity planning.
+
 ## Without Docker
 
 ```bash

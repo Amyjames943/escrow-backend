@@ -141,11 +141,7 @@ pub async fn schedule_retry<'e>(ex: impl PgExecutor<'e>, id: &str, next_attempt_
 
 /// Clears any persisted retry backoff so the payout has no stale schedule.
 pub async fn clear_retry<'e>(ex: impl PgExecutor<'e>, id: &str) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE payouts SET next_attempt_at = NULL, updated_at = now() WHERE id = $1")
-        .bind(id)
-        .execute(ex)
-        .await
-        .map(|_| ())
+    sqlx::query("UPDATE payouts SET next_attempt_at = NULL, updated_at = now() WHERE id = $1").bind(id).execute(ex).await.map(|_| ())
 }
 
 /// A submitted transaction that provably cannot land any more: forget its hash and submit afresh.

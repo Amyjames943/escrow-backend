@@ -39,6 +39,13 @@ paths:
       responses:
         '200': { description: Healthy, content: { application/json: { schema: { $ref: '#/components/schemas/Health' } } } }
         '503': { description: Unhealthy, content: { application/json: { schema: { $ref: '#/components/schemas/Health' } } } }
+  /version:
+    get:
+      tags: [Ops]
+      summary: Running build
+      description: Crate version, git commit (`unknown` when built without git or a `GIT_COMMIT` build arg) and build time. Also exported as the `skillescrow_build_info{version,commit}` gauge on `/metrics`.
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Version' } } } }
   /metrics:
     get:
       tags: [Ops]
@@ -728,11 +735,27 @@ components:
         - type: object
           properties:
             bounty: { $ref: '#/components/schemas/EarningBounty' }
+    Version:
+      type: object
+      properties:
+        version: { type: string, example: 0.1.0 }
+        commit: { type: string, example: 7cbf006a1b2c }
+        builtAt: { type: [string, 'null'], format: date-time }
+    StatusKind:
+      type: string
+      enum: [pending, active, success, warning, error]
+      description: Stable category for colouring a status. pending = waiting on someone, active = in progress, success = done, warning = needs attention, error = failed.
     BountyDetail:
       allOf:
         - { $ref: '#/components/schemas/Bounty' }
         - type: object
           properties:
+            statusLabel:
+              type: string
+              description: 'Stable label for `status`: OPEN=Open, RELEASED=Paid out, REFUNDED=Refunded, DISPUTED=In dispute, RESOLVED=Dispute resolved.'
+            statusKind:
+              $ref: '#/components/schemas/StatusKind'
+              description: 'OPEN=active, RELEASED=success, REFUNDED=warning, DISPUTED=warning, RESOLVED=success.'
             repo: { type: object, properties: { fullName: { type: string } } }
             prs:
               type: array
@@ -742,7 +765,19 @@ components:
                   - type: object
                     properties:
                       reviews: { type: array, items: { $ref: '#/components/schemas/AiReview' } }
-            payouts: { type: array, items: { $ref: '#/components/schemas/Payout' } }
+            payouts:
+              type: array
+              items:
+                allOf:
+                  - { $ref: '#/components/schemas/Payout' }
+                  - type: object
+                    properties:
+                      statusLabel:
+                        type: string
+                        description: 'PENDING_WALLET=Waiting for wallet, QUEUED=Queued, SUBMITTED=Submitted, CONFIRMED=Paid, FAILED=Failed, AWAITING_MAINTAINER=Awaiting maintainer.'
+                      statusKind:
+                        $ref: '#/components/schemas/StatusKind'
+                        description: 'PENDING_WALLET=pending, QUEUED=pending, SUBMITTED=active, CONFIRMED=success, FAILED=error, AWAITING_MAINTAINER=warning.'
     Intent:
       type: object
       properties:

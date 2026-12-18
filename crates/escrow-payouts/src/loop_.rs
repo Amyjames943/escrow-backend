@@ -54,8 +54,7 @@ pub async fn relayer_pass(d: &PayoutDeps, signer: &dyn ReleaseSigner, now: DateT
                     tracing::info!(bounty = p.bounty_id, ?result, "relayer");
                 }
                 Err(e) => {
-                    let delay = chrono::Duration::from_std(backoff(p.attempts + 1))
-                        .unwrap_or_else(|_| chrono::Duration::seconds(300));
+                    let delay = chrono::Duration::from_std(backoff(p.attempts + 1)).unwrap_or_else(|_| chrono::Duration::seconds(300));
                     payouts::schedule_retry(&d.db.pool, &p.id, now + delay).await?;
                     tracing::warn!(bounty = p.bounty_id, error = %e, "relayer transient failure");
                 }

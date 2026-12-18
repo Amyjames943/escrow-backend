@@ -93,11 +93,7 @@ impl Alert {
 
 /// Alerts for the relayer and each channel account whose balance is low or unreadable.
 /// Kept free of the database so it can be unit-tested with a fake reader (#369).
-pub fn balance_alerts(
-    relayer: Option<&Result<f64, String>>,
-    min_xlm: f64,
-    channels: &[(String, Result<f64, String>)],
-) -> Vec<Alert> {
+pub fn balance_alerts(relayer: Option<&Result<f64, String>>, min_xlm: f64, channels: &[(String, Result<f64, String>)]) -> Vec<Alert> {
     let mut out = vec![];
     match relayer {
         Some(Ok(b)) if *b < min_xlm => {

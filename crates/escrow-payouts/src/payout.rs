@@ -74,8 +74,7 @@ pub(crate) async fn audit_payout_transition(
         "error": error,
     });
     if let Err(e) =
-        audit::log(&d.db.pool, "payout", &format!("payout.{}", to_status.to_ascii_lowercase()), &format!("payout:{payout_id}"), &data)
-            .await
+        audit::log(&d.db.pool, "payout", &format!("payout.{}", to_status.to_ascii_lowercase()), &format!("payout:{payout_id}"), &data).await
     {
         tracing::warn!(payout = %payout_id, error = %e, "payout transition audit write failed (best effort)");
     }
@@ -87,8 +86,7 @@ pub(crate) async fn audit_payout_transition(
 /// `payouts::claim_failure_notice` guarantees exactly one claim across concurrent callers.
 const FAILURE_COMMENT: &str =
     "This payout could not be completed and has been flagged for operator attention. No action is needed from you.";
-const MAINTAINER_WINNER_COMMENT: &str =
-    "No payout will be made because the linked wallet matches the bounty maintainer's wallet.";
+const MAINTAINER_WINNER_COMMENT: &str = "No payout will be made because the linked wallet matches the bounty maintainer's wallet.";
 
 async fn notify_once_on_fail_with(d: &PayoutDeps, payout_id: &str, bounty: i64, pr: i32, msg: &str) {
     match payouts::claim_failure_notice(&d.db.pool, payout_id).await {
@@ -275,7 +273,15 @@ async fn settle(
             }
             if chain.status == BountyStatus::Open {
                 payouts::requeue(pool, &p.id).await?;
-                audit_payout_transition(d, &p.id, &p.status, "QUEUED", p.tx_hash.as_deref(), Some("submitted transaction expired; resubmitting")).await;
+                audit_payout_transition(
+                    d,
+                    &p.id,
+                    &p.status,
+                    "QUEUED",
+                    p.tx_hash.as_deref(),
+                    Some("submitted transaction expired; resubmitting"),
+                )
+                .await;
                 return Err(PayoutError::Transient("submitted transaction expired; resubmitting".into()));
             }
             let why = format!("bounty became {} while waiting", chain.status);

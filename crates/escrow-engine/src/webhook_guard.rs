@@ -77,10 +77,7 @@ fn is_public_v6(ip: &Ipv6Addr) -> bool {
 /// name does not resolve to a private address *now*, but a compromised DNS server could
 /// return different addresses at connection time. This function enforces the same check at
 /// delivery time using a custom resolver so that both checks are on the same addresses.
-pub async fn check_resolved_addresses(
-    hostname: &str,
-    resolver: &dyn HostResolver,
-) -> Result<Vec<SocketAddr>, ResolveError> {
+pub async fn check_resolved_addresses(hostname: &str, resolver: &dyn HostResolver) -> Result<Vec<SocketAddr>, ResolveError> {
     let addrs = resolver.resolve(hostname).await?;
     if addrs.is_empty() {
         return Err(ResolveError::NoAddresses);
@@ -94,8 +91,8 @@ pub async fn check_resolved_addresses(
 }
 
 pub mod resolver {
-    use std::net::SocketAddr;
     use std::fmt;
+    use std::net::SocketAddr;
 
     #[derive(Debug, Clone)]
     pub enum ResolveError {
@@ -127,9 +124,7 @@ pub mod resolver {
     #[async_trait::async_trait]
     impl Resolver for SystemResolver {
         async fn resolve(&self, hostname: &str) -> Result<Vec<SocketAddr>, ResolveError> {
-            let resolved = tokio::net::lookup_host(format!("{}:443", hostname))
-                .await
-                .map_err(|e| ResolveError::DnsError(e.to_string()))?;
+            let resolved = tokio::net::lookup_host(format!("{}:443", hostname)).await.map_err(|e| ResolveError::DnsError(e.to_string()))?;
             Ok(resolved.collect())
         }
     }
@@ -190,7 +185,7 @@ mod tests {
 
     #[tokio::test]
     async fn reject_private_resolved_addresses() {
-        use crate::webhook_guard::resolver::{Resolver, ResolveError};
+        use crate::webhook_guard::resolver::{ResolveError, Resolver};
         use std::net::{SocketAddr, SocketAddrV4};
 
         struct MockResolver {
@@ -201,28 +196,18 @@ mod tests {
         impl Resolver for MockResolver {
             async fn resolve(&self, _hostname: &str) -> Result<Vec<SocketAddr>, ResolveError> {
                 if self.should_return_private {
-                    Ok(vec![SocketAddr::V4(SocketAddrV4::new(
-                        "192.168.1.1".parse().unwrap(),
-                        443,
-                    ))])
+                    Ok(vec![SocketAddr::V4(SocketAddrV4::new("192.168.1.1".parse().unwrap(), 443))])
                 } else {
-                    Ok(vec![SocketAddr::V4(SocketAddrV4::new(
-                        "8.8.8.8".parse().unwrap(),
-                        443,
-                    ))])
+                    Ok(vec![SocketAddr::V4(SocketAddrV4::new("8.8.8.8".parse().unwrap(), 443))])
                 }
             }
         }
 
-        let public_resolver = MockResolver {
-            should_return_private: false,
-        };
+        let public_resolver = MockResolver { should_return_private: false };
         let result = check_resolved_addresses("example.com", &public_resolver).await;
         assert!(result.is_ok(), "should accept public addresses");
 
-        let private_resolver = MockResolver {
-            should_return_private: true,
-        };
+        let private_resolver = MockResolver { should_return_private: true };
         let result = check_resolved_addresses("example.com", &private_resolver).await;
         assert!(result.is_err(), "should reject private addresses");
         match result {
