@@ -87,7 +87,8 @@ pub async fn reconcile(rt: Runtime, dry_run: bool, apply: bool, json_output: boo
     if dry_run && apply {
         anyhow::bail!("--dry-run and --apply are mutually exclusive");
     }
-    let changes = escrow_engine::reconcile::reconcile_bounties(&rt.db, &rt.chain, dry_run || !apply).await.map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    let changes =
+        escrow_engine::reconcile::reconcile_bounties(&rt.db, &rt.chain, dry_run || !apply).await.map_err(|e| anyhow::anyhow!("{e:?}"))?;
 
     if json_output {
         println!("{}", serde_json::to_string_pretty(&changes)?);
@@ -107,7 +108,9 @@ pub async fn reconcile(rt: Runtime, dry_run: bool, apply: bool, json_output: boo
     }
 
     if apply {
-        escrow_engine::reconcile::record_reconciliation_audit(&rt.db, &changes, "escrowd:reconcile").await.map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        escrow_engine::reconcile::record_reconciliation_audit(&rt.db, &changes, "escrowd:reconcile")
+            .await
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
         println!("changes applied and recorded in audit log");
     } else if !dry_run {
         println!("dry-run only; use --apply to make changes");

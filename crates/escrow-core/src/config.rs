@@ -508,7 +508,8 @@ impl Config {
                 let has_approle = vault_role_id.is_some() && vault_secret_id.is_some();
                 if vault_addr.is_none() || vault_transit_key.is_none() || (!has_token && !has_approle) {
                     r.errors.push(
-                        "RELAYER_SIGNER=vault: needs VAULT_ADDR, VAULT_TRANSIT_KEY and either VAULT_TOKEN or VAULT_ROLE_ID+VAULT_SECRET_ID".into(),
+                        "RELAYER_SIGNER=vault: needs VAULT_ADDR, VAULT_TRANSIT_KEY and either VAULT_TOKEN or VAULT_ROLE_ID+VAULT_SECRET_ID"
+                            .into(),
                     );
                 }
                 if vault_role_id.is_some() != vault_secret_id.is_some() {
@@ -534,9 +535,8 @@ impl Config {
         let admin_github_ids = r
             .matches("ADMIN_GITHUB_IDS", &digits_list, "comma-separated numeric GitHub ids")
             .map(|v| {
-                let ids: Result<Vec<i64>, _> = v.split(',')
-                    .map(|x| x.parse::<i64>().map_err(|_| format!("ADMIN_GITHUB_IDS: '{}' overflows i64", x)))
-                    .collect();
+                let ids: Result<Vec<i64>, _> =
+                    v.split(',').map(|x| x.parse::<i64>().map_err(|_| format!("ADMIN_GITHUB_IDS: '{}' overflows i64", x))).collect();
                 match ids {
                     Ok(parsed) => parsed,
                     Err(e) => {
@@ -596,11 +596,7 @@ impl Config {
 
         // #367: the wallet needs time to open and approve, but a very long window keeps a stale
         // transaction alive. Bound the operator's choice the same way other timings are bounded.
-        let user_tx_valid_secs = r.number_in(
-            "USER_TX_VALID_SECS",
-            600u64,
-            MIN_USER_TX_VALID_SECS..=MAX_USER_TX_VALID_SECS,
-        );
+        let user_tx_valid_secs = r.number_in("USER_TX_VALID_SECS", 600u64, MIN_USER_TX_VALID_SECS..=MAX_USER_TX_VALID_SECS);
 
         let ai_price_input = r.number("AI_PRICE_INPUT_PER_MTOK", 3.0f64);
         let ai_price_output = r.number("AI_PRICE_OUTPUT_PER_MTOK", 15.0f64);
@@ -652,15 +648,14 @@ impl Config {
                     return true;
                 }
                 // module=level format
-                if let Some((_module, level)) = part.split_once('=') {
-                    LEVELS.contains(&level.trim())
-                } else {
-                    false
-                }
+                if let Some((_module, level)) = part.split_once('=') { LEVELS.contains(&level.trim()) } else { false }
             })
         };
         if !log_level.is_empty() && !is_valid_level(&log_level) {
-            r.errors.push(format!("LOG_LEVEL: '{}' is not a valid log level (use error, warn, info, debug, trace, or module=level)", log_level));
+            r.errors.push(format!(
+                "LOG_LEVEL: '{}' is not a valid log level (use error, warn, info, debug, trace, or module=level)",
+                log_level
+            ));
         }
 
         let log_format = r.string("LOG_FORMAT", LogFormat::Text.as_str()).parse().unwrap_or_else(|()| {
@@ -1335,7 +1330,7 @@ mod tests {
     fn webhook_secret_below_32_chars_produces_warning() {
         let c = Config::from_map(&with(&[
             ("GITHUB_WEBHOOK_SECRET", "short123"),
-            ("DB_MAX_CONNECTIONS", "20"),  // Set high enough to avoid DB warning
+            ("DB_MAX_CONNECTIONS", "20"), // Set high enough to avoid DB warning
         ]))
         .unwrap();
         assert_eq!(c.webhook_secret, "short123");

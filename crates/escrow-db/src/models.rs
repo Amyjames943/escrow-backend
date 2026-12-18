@@ -311,10 +311,7 @@ mod tests {
         got.sort();
         got.dedup();
         let got: Vec<&str> = got.iter().map(|s| s.as_str()).collect();
-        assert_eq!(
-            got, expected,
-            "{name} CHECK must match the Rust enum exactly — add a migration when you add a variant"
-        );
+        assert_eq!(got, expected, "{name} CHECK must match the Rust enum exactly — add a migration when you add a variant");
     }
 
     #[test]
@@ -339,9 +336,6 @@ mod tests {
     fn review_verdict_check_matches_the_verdict_enum() {
         // Verdict lives in escrow-ai (depends on this crate); mirror the four spellings from
         // escrow_ai::schema::Verdict and keep them equal.
-        assert_enum_matches(
-            "ai_reviews_verdict_check",
-            &["likely_meets", "partially_meets", "does_not_meet", "needs_human"],
-        );
+        assert_enum_matches("ai_reviews_verdict_check", &["likely_meets", "partially_meets", "does_not_meet", "needs_human"]);
     }
 }

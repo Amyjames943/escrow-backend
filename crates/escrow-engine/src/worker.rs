@@ -306,12 +306,7 @@ pub async fn run_alerts_tick(w: &WorkerDeps) {
     };
     // #369: every channel account is checked too; a dry one is quarantined and stalls payouts.
     let channel_balances = match &w.relayer {
-        Some(r) => r
-            .channel_balances_xlm()
-            .await
-            .into_iter()
-            .map(|(addr, bal)| (addr, bal.map_err(|e| e.to_string())))
-            .collect(),
+        Some(r) => r.channel_balances_xlm().await.into_iter().map(|(addr, bal)| (addr, bal.map_err(|e| e.to_string()))).collect(),
         None => vec![],
     };
     let tip = w.chain.latest_ledger().await.ok();
@@ -345,9 +340,7 @@ async fn run_solvency_checks(
     chain: &dyn escrow_chain::ChainReader,
     alerts: &Arc<AlertSender>,
 ) -> Result<usize, Box<dyn std::error::Error + Send + Sync>> {
-    let tokens: Vec<String> = sqlx::query_scalar("SELECT DISTINCT token FROM bounties ORDER BY token")
-        .fetch_all(&db.pool)
-        .await?;
+    let tokens: Vec<String> = sqlx::query_scalar("SELECT DISTINCT token FROM bounties ORDER BY token").fetch_all(&db.pool).await?;
 
     for token in &tokens {
         match crate::solvency::check_token_solvency(db, chain, token).await {

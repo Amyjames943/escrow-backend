@@ -7,10 +7,10 @@ use crate::{
     state::AppState,
 };
 use axum::{
+    Json, Router,
     extract::{Path, State},
     http::HeaderMap,
     routing::{delete as delete_handler, get as get_handler, post},
-    Json, Router,
 };
 use escrow_db::webhooks::subscriptions::{self, WebhookSubscription};
 use escrow_engine::webhook_guard;
@@ -28,13 +28,7 @@ pub struct SubscriptionView {
 
 impl From<WebhookSubscription> for SubscriptionView {
     fn from(s: WebhookSubscription) -> Self {
-        SubscriptionView {
-            id: s.id,
-            url: s.url,
-            events: s.events,
-            enabled: s.enabled,
-            created_at: s.created_at,
-        }
+        SubscriptionView { id: s.id, url: s.url, events: s.events, enabled: s.enabled, created_at: s.created_at }
     }
 }
 
@@ -77,47 +71,26 @@ pub async fn create(
     let secret = escrow_core::security::random_hex::<32>();
 
     let event_strs: Vec<&str> = req.events.iter().map(|e| e.as_str()).collect();
-    let subscription = subscriptions::create(
-        &s.db.pool,
-        &id,
-        &req.url,
-        &secret,
-        &event_strs,
-        user.user.github_id,
-    )
-    .await
-    .map_err(|_| ApiError::internal())?;
-
-    Ok(Json(SubscriptionWithSecret {
-        subscription: subscription.into(),
-        secret,
-    }))
-}
-
-pub async fn list(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-) -> ApiResult<Json<Vec<SubscriptionView>>> {
-    let user = require_user(&s, &headers, false).await?;
-
-    let subs = subscriptions::list_by_user(&s.db.pool, user.user.github_id)
+    let subscription = subscriptions::create(&s.db.pool, &id, &req.url, &secret, &event_strs, user.user.github_id)
         .await
         .map_err(|_| ApiError::internal())?;
+
+    Ok(Json(SubscriptionWithSecret { subscription: subscription.into(), secret }))
+}
+
+pub async fn list(State(s): State<AppState>, headers: HeaderMap) -> ApiResult<Json<Vec<SubscriptionView>>> {
+    let user = require_user(&s, &headers, false).await?;
+
+    let subs = subscriptions::list_by_user(&s.db.pool, user.user.github_id).await.map_err(|_| ApiError::internal())?;
 
     Ok(Json(subs.into_iter().map(|s| s.into()).collect()))
 }
 
-pub async fn get_subscription(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> ApiResult<Json<SubscriptionView>> {
+pub async fn get_subscription(State(s): State<AppState>, headers: HeaderMap, Path(id): Path<String>) -> ApiResult<Json<SubscriptionView>> {
     let user = require_user(&s, &headers, false).await?;
 
-    let sub = subscriptions::get(&s.db.pool, &id)
-        .await
-        .map_err(|_| ApiError::internal())?
-        .ok_or_else(|| ApiError::not_found("subscription"))?;
+    let sub =
+        subscriptions::get(&s.db.pool, &id).await.map_err(|_| ApiError::internal())?.ok_or_else(|| ApiError::not_found("subscription"))?;
 
     if sub.created_by != Some(user.user.github_id) {
         return Err(ApiError::forbidden("forbidden", "cannot access another user's subscription"));
@@ -134,10 +107,8 @@ pub async fn update(
 ) -> ApiResult<Json<SubscriptionView>> {
     let user = require_user(&s, &headers, true).await?;
 
-    let sub = subscriptions::get(&s.db.pool, &id)
-        .await
-        .map_err(|_| ApiError::internal())?
-        .ok_or_else(|| ApiError::not_found("subscription"))?;
+    let sub =
+        subscriptions::get(&s.db.pool, &id).await.map_err(|_| ApiError::internal())?.ok_or_else(|| ApiError::not_found("subscription"))?;
 
     if sub.created_by != Some(user.user.github_id) {
         return Err(ApiError::forbidden("forbidden", "cannot modify another user's subscription"));
@@ -148,35 +119,22 @@ pub async fn update(
             return Err(ApiError::bad_request("at least one event is required"));
         }
         let event_strs: Vec<&str> = events.iter().map(|e| e.as_str()).collect();
-        subscriptions::update_events(&s.db.pool, &id, &event_strs, user.user.github_id)
-            .await
-            .map_err(|_| ApiError::internal())?;
+        subscriptions::update_events(&s.db.pool, &id, &event_strs, user.user.github_id).await.map_err(|_| ApiError::internal())?;
     }
 
     if let Some(enabled) = req.enabled {
-        subscriptions::toggle_enabled(&s.db.pool, &id, user.user.github_id, enabled)
-            .await
-            .map_err(|_| ApiError::internal())?;
+        subscriptions::toggle_enabled(&s.db.pool, &id, user.user.github_id, enabled).await.map_err(|_| ApiError::internal())?;
     }
 
-    let updated = subscriptions::get(&s.db.pool, &id)
-        .await
-        .map_err(|_| ApiError::internal())?
-        .ok_or_else(ApiError::internal)?;
+    let updated = subscriptions::get(&s.db.pool, &id).await.map_err(|_| ApiError::internal())?.ok_or_else(ApiError::internal)?;
 
     Ok(Json(updated.into()))
 }
 
-pub async fn delete_subscription(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> ApiResult<()> {
+pub async fn delete_subscription(State(s): State<AppState>, headers: HeaderMap, Path(id): Path<String>) -> ApiResult<()> {
     let user = require_user(&s, &headers, true).await?;
 
-    let deleted = subscriptions::delete(&s.db.pool, &id, user.user.github_id)
-        .await
-        .map_err(|_| ApiError::internal())?;
+    let deleted = subscriptions::delete(&s.db.pool, &id, user.user.github_id).await.map_err(|_| ApiError::internal())?;
 
     if !deleted {
         return Err(ApiError::not_found("subscription"));

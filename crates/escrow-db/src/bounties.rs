@@ -204,17 +204,16 @@ pub async fn lock_card(conn: &mut PgConnection, id: i64) -> Result<(), sqlx::Err
 
 /// Get all non-terminal bounties (OPEN or DISPUTED).
 pub async fn get_non_terminal<'e>(ex: impl PgExecutor<'e>) -> Result<Vec<Bounty>, sqlx::Error> {
-    sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {BOUNTY_COLS} FROM bounties WHERE status IN ('OPEN','DISPUTED') ORDER BY id"))).fetch_all(ex).await
+    sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {BOUNTY_COLS} FROM bounties WHERE status IN ('OPEN','DISPUTED') ORDER BY id")))
+        .fetch_all(ex)
+        .await
 }
 
 /// (funded, released, fees, refunded, held) as read from Postgres.
 type TotalsRow = (Option<i64>, Option<i64>, Option<i64>, Option<i64>, Option<i64>);
 
 /// Get bounty totals for a token: (funded, released, fees, refunded, held).
-pub async fn get_totals_for_token<'e>(
-    ex: impl PgExecutor<'e>,
-    token: &str,
-) -> Result<(i128, i128, i128, i128, i128), sqlx::Error> {
+pub async fn get_totals_for_token<'e>(ex: impl PgExecutor<'e>, token: &str) -> Result<(i128, i128, i128, i128, i128), sqlx::Error> {
     let row: TotalsRow = sqlx::query_as(
         "SELECT
             COALESCE(SUM(CASE WHEN status IN ('OPEN','DISPUTED','RELEASED') THEN amount::numeric::int8 ELSE 0 END), 0) as funded,
@@ -222,7 +221,7 @@ pub async fn get_totals_for_token<'e>(
             COALESCE(SUM(CASE WHEN status = 'RELEASED' THEN (amount * fee_bps / 10000)::numeric::int8 ELSE 0 END), 0) as fees,
             COALESCE(SUM(CASE WHEN status = 'REFUNDED' THEN amount::numeric::int8 ELSE 0 END), 0) as refunded,
             COALESCE(SUM(CASE WHEN status IN ('OPEN','DISPUTED') THEN amount::numeric::int8 ELSE 0 END), 0) as held
-         FROM bounties WHERE token = $1"
+         FROM bounties WHERE token = $1",
     )
     .bind(token)
     .fetch_one(ex)

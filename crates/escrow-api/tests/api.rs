@@ -358,7 +358,10 @@ async fn a_bounty_detail_includes_prs_reviews_and_payouts(pool: PgPool) {
     assert_eq!(r.body["prs"][0]["reviews"][0]["score"], 90);
     assert_eq!(r.body["payouts"][0]["status"], "PENDING_WALLET");
     // #407: stable labels next to the raw statuses
-    assert_eq!((r.body["status"].as_str(), r.body["statusLabel"].as_str(), r.body["statusKind"].as_str()), (Some("OPEN"), Some("Open"), Some("active")));
+    assert_eq!(
+        (r.body["status"].as_str(), r.body["statusLabel"].as_str(), r.body["statusKind"].as_str()),
+        (Some("OPEN"), Some("Open"), Some("active"))
+    );
     assert_eq!(
         (r.body["payouts"][0]["statusLabel"].as_str(), r.body["payouts"][0]["statusKind"].as_str()),
         (Some("Waiting for wallet"), Some("pending"))
@@ -472,7 +475,11 @@ async fn metrics_are_prometheus_text_and_can_require_a_token(pool: PgPool) {
         m.text
     );
     assert!(m.headers["content-type"].to_str().unwrap().starts_with("text/plain"));
-    let build = format!("skillescrow_build_info{{version=\"{}\",commit=\"{}\"}} 1", escrow_api::build_info::VERSION, escrow_api::build_info::COMMIT);
+    let build = format!(
+        "skillescrow_build_info{{version=\"{}\",commit=\"{}\"}} 1",
+        escrow_api::build_info::VERSION,
+        escrow_api::build_info::COMMIT
+    );
     assert!(m.text.contains(&build), "{}", m.text);
 }
 
@@ -1491,10 +1498,7 @@ async fn reconcile_confirms_a_payout_whose_release_landed(pool: PgPool) {
     assert_eq!((row.status.as_str(), row.tx_hash.as_deref()), ("CONFIRMED", Some("landedhash")));
 
     // audit-logged
-    assert!(
-        escrow_db::audit::exists(&pool, "payout.reconcile", &format!("payout:{}", p.id)).await.unwrap(),
-        "reconcile audit entry"
-    );
+    assert!(escrow_db::audit::exists(&pool, "payout.reconcile", &format!("payout:{}", p.id)).await.unwrap(), "reconcile audit entry");
 }
 
 /// #104: tx is gone and the bounty is still OPEN → requeue (hash cleared, status QUEUED).

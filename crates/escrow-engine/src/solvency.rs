@@ -60,11 +60,7 @@ pub async fn check_token_solvency(
     };
 
     let severity = if discrepancy.is_some() {
-        if balance_actual < held_expected {
-            SolvencySeverity::Critical
-        } else {
-            SolvencySeverity::Warning
-        }
+        if balance_actual < held_expected { SolvencySeverity::Critical } else { SolvencySeverity::Warning }
     } else {
         SolvencySeverity::Ok
     };

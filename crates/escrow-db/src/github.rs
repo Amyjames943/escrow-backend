@@ -101,11 +101,7 @@ pub async fn rename_repo<'e>(ex: impl PgExecutor<'e>, id: i64, full_name: &str) 
 pub async fn suspend_repo<'e>(ex: impl PgExecutor<'e>, id: i64) -> Result<(), sqlx::Error> {
     // Soft delete: we could add a 'suspended_at' column, but for now just removing from active repos
     // is enough to prevent new bounties. Existing bounties remain intact.
-    sqlx::query("UPDATE repos SET installation_id = -1 WHERE id = $1")
-        .bind(id)
-        .execute(ex)
-        .await
-        .map(|_| ())
+    sqlx::query("UPDATE repos SET installation_id = -1 WHERE id = $1").bind(id).execute(ex).await.map(|_| ())
 }
 
 pub async fn get_repo<'e>(ex: impl PgExecutor<'e>, id: i64) -> Result<Option<Repo>, sqlx::Error> {

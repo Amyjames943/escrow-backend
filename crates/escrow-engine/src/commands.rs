@@ -2,12 +2,12 @@
 
 use crate::{error::EngineError, ports::ReviewScheduler};
 use chrono::{DateTime, Duration, Utc};
+use escrow_core::{BountyStatus, PayoutStatus};
 use escrow_core::{
     amounts::display,
     command::{Command, DEFAULT_DAYS, TokenSymbol, parse_command},
     security::random_b64url,
 };
-use escrow_core::{BountyStatus, PayoutStatus};
 use escrow_db::{Db, audit, bounties, disputes, github, intents, payouts, prs};
 use escrow_github::{GithubApi, payloads::IssueCommentEvent};
 use std::sync::Arc;
@@ -356,6 +356,9 @@ async fn status_reply(d: &CommandDeps, ev: &IssueCommentEvent) -> Result<(&'stat
                 escrow_core::DISPUTE_RESPONSE_HOURS
             ),
         ),
-        (st, _) => ("closed", format!("This bounty ({amount}) is closed: {}. There is nothing left to claim. {details}", st.label().to_lowercase())),
+        (st, _) => (
+            "closed",
+            format!("This bounty ({amount}) is closed: {}. There is nothing left to claim. {details}", st.label().to_lowercase()),
+        ),
     })
 }

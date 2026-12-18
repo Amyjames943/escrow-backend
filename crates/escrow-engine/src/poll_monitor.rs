@@ -14,13 +14,7 @@ pub struct PollFailureMonitor {
 
 impl PollFailureMonitor {
     pub fn new(threshold: u32, base_backoff: Duration, max_backoff: Duration) -> Self {
-        Self {
-            consecutive_failures: 0,
-            threshold,
-            base_backoff,
-            max_backoff,
-            last_error: None,
-        }
+        Self { consecutive_failures: 0, threshold, base_backoff, max_backoff, last_error: None }
     }
 
     /// Records a failed poll attempt, computes current backoff delay,
@@ -32,18 +26,11 @@ impl PollFailureMonitor {
         // Exponential backoff: min(base * 2^(failures - 1), max_backoff)
         // Use Duration arithmetic to avoid u32 overflow: multiply base by powers of 2
         let exp = self.consecutive_failures.saturating_sub(1);
-        let backoff = if exp >= 32 {
-            self.max_backoff
-        } else {
-            self.base_backoff.saturating_mul(1 << exp).min(self.max_backoff)
-        };
+        let backoff = if exp >= 32 { self.max_backoff } else { self.base_backoff.saturating_mul(1 << exp).min(self.max_backoff) };
 
         // Alert only on the threshold, not on every subsequent failure
         let alert = if self.consecutive_failures == self.threshold {
-            Some(format!(
-                "CRITICAL: Indexer poll failed {} consecutive times. Last error: {}",
-                self.consecutive_failures, err
-            ))
+            Some(format!("CRITICAL: Indexer poll failed {} consecutive times. Last error: {}", self.consecutive_failures, err))
         } else {
             None
         };
@@ -112,11 +99,7 @@ mod tests {
                 assert!(alert.is_none(), "Alert should only fire once at threshold");
             }
             // Verify backoff grows exponentially: 100ms * 2^(i-1)
-            let expected = if i >= 11 {
-                Duration::from_millis(10000)
-            } else {
-                Duration::from_millis(100 * (1 << (i - 1)))
-            };
+            let expected = if i >= 11 { Duration::from_millis(10000) } else { Duration::from_millis(100 * (1 << (i - 1))) };
             assert_eq!(backoff, expected, "Backoff mismatch at failure {}", i);
         }
     }

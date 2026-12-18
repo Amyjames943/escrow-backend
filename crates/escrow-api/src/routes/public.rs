@@ -1,4 +1,3 @@
-
 use crate::{
     error::{ApiError, ApiResult},
     state::AppState,
@@ -30,57 +29,31 @@ const DETAIL_CACHE_CONTROL: &str = "public, max-age=5";
 
 pub async fn health(State(s): State<AppState>) -> Response {
     let h = health_report(&s.db, s.chain.as_ref(), s.cfg.check_indexer_lag).await;
-    (
-        if h.ok {
-            StatusCode::OK
-        } else {
-            StatusCode::SERVICE_UNAVAILABLE
-        },
-        Json(h),
-    )
-        .into_response()
+    (if h.ok { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE }, Json(h)).into_response()
 }
 
 /// Which build is running: crate version, git commit and build time (#406).
 pub async fn version() -> Response {
     use crate::build_info::{COMMIT, VERSION, built_at};
-    (
-        [(header::CACHE_CONTROL, "public, max-age=60")],
-        Json(json!({ "version": VERSION, "commit": COMMIT, "builtAt": built_at() })),
-    )
+    ([(header::CACHE_CONTROL, "public, max-age=60")], Json(json!({ "version": VERSION, "commit": COMMIT, "builtAt": built_at() })))
         .into_response()
 }
 
 pub async fn metrics(State(s): State<AppState>, headers: HeaderMap) -> ApiResult<Response> {
     if s.cfg.metrics_token.is_none() {
-        METRICS_PUBLIC_WARN.call_once(|| {
-            tracing::warn!(
-                "METRICS_TOKEN is unset: /metrics is public and exposes bounty, payout and job counts"
-            )
-        });
+        METRICS_PUBLIC_WARN
+            .call_once(|| tracing::warn!("METRICS_TOKEN is unset: /metrics is public and exposes bounty, payout and job counts"));
     }
 
     if let Some(token) = &s.cfg.metrics_token {
-        let given = headers
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Bearer "))
-            .unwrap_or("");
+        let given = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).unwrap_or("");
 
         if !ct_eq(given, token) {
-            return Err(ApiError::new(
-                401,
-                "unauthenticated",
-                "metrics require a bearer token",
-            ));
+            return Err(ApiError::new(401, "unauthenticated", "metrics require a bearer token"));
         }
     }
 
-    Ok((
-        [(header::CONTENT_TYPE, "text/plain; version=0.0.4")],
-        s.metrics.render(&s.db).await,
-    )
-        .into_response())
+    Ok(([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], s.metrics.render(&s.db).await).into_response())
 }
 
 /// Contract parameters the web app shows (fee, refund grace, durations)
@@ -118,9 +91,7 @@ pub async fn stats(State(s): State<AppState>) -> ApiResult<Response> {
     }
 
     let by_status: Vec<(String, i64)> =
-        sqlx::query_as("SELECT status, count(*) FROM bounties GROUP BY status")
-            .fetch_all(&s.db.pool)
-            .await?;
+        sqlx::query_as("SELECT status, count(*) FROM bounties GROUP BY status").fetch_all(&s.db.pool).await?;
 
     let open: Vec<(String, i64, String)> = sqlx::query_as(
         "SELECT token, count(*), COALESCE(sum(amount),0)::text
@@ -143,15 +114,7 @@ pub async fn stats(State(s): State<AppState>) -> ApiResult<Response> {
     let mut counts = serde_json::Map::new();
 
     for st in escrow_core::BountyStatus::ALL {
-        counts.insert(
-            st.as_str().into(),
-            json!(
-                by_status
-                    .iter()
-                    .find(|(k, _)| k == st.as_str())
-                    .map_or(0, |(_, n)| *n)
-            ),
-        );
+        counts.insert(st.as_str().into(), json!(by_status.iter().find(|(k, _)| k == st.as_str()).map_or(0, |(_, n)| *n)));
     }
 
     let open_by_token: Vec<_> = open
@@ -172,11 +135,7 @@ pub async fn stats(State(s): State<AppState>) -> ApiResult<Response> {
     });
     *cache = Some(crate::state::StatsCache { data: data.clone(), cached_at: now });
 
-    Ok((
-        [(header::CACHE_CONTROL, "public, max-age=30")],
-        Json(data),
-    )
-        .into_response())
+    Ok(([(header::CACHE_CONTROL, "public, max-age=30")], Json(data)).into_response())
 }
 
 #[derive(Deserialize, Default)]
@@ -231,11 +190,7 @@ pub async fn list_bounties(
 
     let limit = match q.limit.as_deref() {
         None => 20,
-        Some(l) => l
-            .parse::<i64>()
-            .ok()
-            .filter(|n| (1..=50).contains(n))
-            .ok_or_else(bad)?,
+        Some(l) => l.parse::<i64>().ok().filter(|n| (1..=50).contains(n)).ok_or_else(bad)?,
     };
 
     let filter = ListFilter {
@@ -253,16 +208,9 @@ pub async fn list_bounties(
 
     rows.truncate(limit as usize);
 
-    let next_cursor = if more {
-        rows.last().map(|r| r.bounty.id.to_string())
-    } else {
-        None
-    };
+    let next_cursor = if more { rows.last().map(|r| r.bounty.id.to_string()) } else { None };
 
-    let page = Page {
-        items: rows,
-        next_cursor,
-    };
+    let page = Page { items: rows, next_cursor };
 
     Ok(([(header::CACHE_CONTROL, LIST_CACHE_CONTROL)], Json(page)).into_response())
 }
@@ -311,10 +259,7 @@ pub struct Detail {
 /// This function is intended to replace repeated `detail_of()` calls when
 /// assembling admin dispute pages.
 ///
-pub async fn detail_of_many(
-    s: &AppState,
-    ids: &[i64],
-) -> ApiResult<HashMap<i64, Option<Detail>>> {
+pub async fn detail_of_many(s: &AppState, ids: &[i64]) -> ApiResult<HashMap<i64, Option<Detail>>> {
     let mut result = HashMap::with_capacity(ids.len());
 
     if ids.is_empty() {
@@ -345,19 +290,13 @@ pub async fn detail_of_many(
     // Group reviews by PR ID.
     let mut reviews_by_pr: HashMap<_, Vec<AiReview>> = HashMap::new();
     for review in review_rows {
-        reviews_by_pr
-            .entry(review.pr_id)
-            .or_default()
-            .push(review);
+        reviews_by_pr.entry(review.pr_id).or_default().push(review);
     }
 
     // Group payouts by bounty ID.
     let mut payouts_by_bounty: HashMap<i64, Vec<Payout>> = HashMap::new();
     for payout in payout_rows {
-        payouts_by_bounty
-            .entry(payout.bounty_id)
-            .or_default()
-            .push(payout);
+        payouts_by_bounty.entry(payout.bounty_id).or_default().push(payout);
     }
 
     // Assemble details.
@@ -384,9 +323,7 @@ pub async fn detail_of_many(
                 status_label: st.label(),
                 status_kind: st.kind(),
                 bounty,
-                repo: RepoName {
-                    full_name: repo.full_name,
-                },
+                repo: RepoName { full_name: repo.full_name },
                 ai_reviews,
                 prs,
                 payouts,
@@ -449,44 +386,26 @@ pub(crate) async fn earnings_page(
     let Query(q) = q.map_err(|_| ApiError::bad_request("invalid query"))?;
     let bad = || ApiError::bad_request("invalid query");
 
-    if q.cursor.as_deref().is_some_and(|c| {
-        !(10..=40).contains(&c.len())
-            || !c.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-    }) {
+    if q.cursor
+        .as_deref()
+        .is_some_and(|c| !(10..=40).contains(&c.len()) || !c.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()))
+    {
         return Err(bad());
     }
 
     let limit = match q.limit.as_deref() {
         None => 20,
-        Some(l) => l
-            .parse::<i64>()
-            .ok()
-            .filter(|n| (1..=50).contains(n))
-            .ok_or_else(bad)?,
+        Some(l) => l.parse::<i64>().ok().filter(|n| (1..=50).contains(n)).ok_or_else(bad)?,
     };
 
-    let mut items = payouts::earnings(
-        &s.db.pool,
-        github_id,
-        only_confirmed,
-        q.cursor.as_deref(),
-        limit,
-    )
-    .await?;
+    let mut items = payouts::earnings(&s.db.pool, github_id, only_confirmed, q.cursor.as_deref(), limit).await?;
 
     let more = items.len() as i64 > limit;
     items.truncate(limit as usize);
 
-    let next_cursor = if more {
-        items.last().map(|e| e.payout.id.clone())
-    } else {
-        None
-    };
+    let next_cursor = if more { items.last().map(|e| e.payout.id.clone()) } else { None };
 
-    Ok(EarningsPage {
-        items,
-        next_cursor,
-    })
+    Ok(EarningsPage { items, next_cursor })
 }
 
 pub async fn get_user(
@@ -498,17 +417,11 @@ pub async fn get_user(
         return Err(ApiError::not_found("user"));
     }
 
-    let u = users::by_login(&s.db.pool, &login)
-        .await?
-        .ok_or_else(|| ApiError::not_found("user"))?;
+    let u = users::by_login(&s.db.pool, &login).await?.ok_or_else(|| ApiError::not_found("user"))?;
 
     let page = earnings_page(&s, u.github_id, true, q).await?;
 
-    let paid: Vec<_> = page
-        .items
-        .into_iter()
-        .map(|e| json!({ "bounty": e.bounty, "txHash": e.payout.tx_hash }))
-        .collect();
+    let paid: Vec<_> = page.items.into_iter().map(|e| json!({ "bounty": e.bounty, "txHash": e.payout.tx_hash })).collect();
 
     Ok(Json(json!({
         "login": u.github_login,

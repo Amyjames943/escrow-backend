@@ -109,16 +109,14 @@ pub async fn set_pending_resolution<'e>(
     winner: Option<&str>,
     winner_bps: u32,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "UPDATE disputes SET pending_note = $2, pending_winner = $3, pending_winner_bps = $4, updated_at = now() WHERE id = $1",
-    )
-    .bind(id)
-    .bind(note)
-    .bind(winner)
-    .bind(winner_bps as i32)
-    .execute(ex)
-    .await
-    .map(|_| ())
+    sqlx::query("UPDATE disputes SET pending_note = $2, pending_winner = $3, pending_winner_bps = $4, updated_at = now() WHERE id = $1")
+        .bind(id)
+        .bind(note)
+        .bind(winner)
+        .bind(winner_bps as i32)
+        .execute(ex)
+        .await
+        .map(|_| ())
 }
 
 pub async fn promote_pending_resolution<'e>(ex: impl PgExecutor<'e>, id: &str) -> Result<bool, sqlx::Error> {

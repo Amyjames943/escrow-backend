@@ -25,14 +25,8 @@ pub struct DispatchDeps {
 ///
 /// Keep this in sync with the arms of `dispatch_webhook`; the `receive`
 /// handler consults it to decide what to enqueue.
-pub const HANDLED_WEBHOOK_EVENTS: &[&str] = &[
-    "installation",
-    "installation_repositories",
-    "repository",
-    "issue_comment",
-    "pull_request",
-    "issues",
-];
+pub const HANDLED_WEBHOOK_EVENTS: &[&str] =
+    &["installation", "installation_repositories", "repository", "issue_comment", "pull_request", "issues"];
 
 /// Returns `true` when the engine has a handler for `event`. The webhook
 /// receiver uses this as the queue filter.

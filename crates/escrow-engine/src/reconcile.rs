@@ -20,10 +20,7 @@ impl EventGap {
 }
 
 /// Detect if there's a gap between our cursor and the RPC's oldest retained ledger.
-pub async fn detect_event_gap(
-    db: &Db,
-    chain: &dyn ChainReader,
-) -> Result<Option<EventGap>, Box<dyn std::error::Error>> {
+pub async fn detect_event_gap(db: &Db, chain: &dyn ChainReader) -> Result<Option<EventGap>, Box<dyn std::error::Error>> {
     const CURSOR_ID: &str = "bounty_escrow";
 
     // Get the saved cursor from the database
@@ -39,11 +36,7 @@ pub async fn detect_event_gap(
 
     // Check if there's a gap
     if cursor_ledger_num < oldest_ledger {
-        let gap = EventGap {
-            gap_start: cursor_ledger_num,
-            gap_end: oldest_ledger,
-            detected_at: Utc::now(),
-        };
+        let gap = EventGap { gap_start: cursor_ledger_num, gap_end: oldest_ledger, detected_at: Utc::now() };
         Ok(Some(gap))
     } else {
         Ok(None)
@@ -68,12 +61,13 @@ pub async fn reconcile_bounties(
 ) -> Result<Vec<BountyReconciliation>, Box<dyn std::error::Error>> {
     use sqlx::Row;
 
-    let non_terminal_rows: Vec<(i64, String)> = sqlx::query("SELECT id, status FROM bounties WHERE status NOT IN ('RELEASED', 'REFUNDED', 'DISPUTED')")
-        .fetch_all(&db.pool)
-        .await?
-        .into_iter()
-        .map(|row| (row.get("id"), row.get("status")))
-        .collect();
+    let non_terminal_rows: Vec<(i64, String)> =
+        sqlx::query("SELECT id, status FROM bounties WHERE status NOT IN ('RELEASED', 'REFUNDED', 'DISPUTED')")
+            .fetch_all(&db.pool)
+            .await?
+            .into_iter()
+            .map(|row| (row.get("id"), row.get("status")))
+            .collect();
 
     let mut changes = Vec::new();
     for (bounty_id, db_status) in non_terminal_rows {
@@ -84,20 +78,11 @@ pub async fn reconcile_bounties(
             let mut change_details = vec![format!("chain status is {}", chain_status)];
 
             if !dry_run {
-                sqlx::query("UPDATE bounties SET status = $1 WHERE id = $2")
-                    .bind(&chain_status)
-                    .bind(bounty_id)
-                    .execute(&db.pool)
-                    .await?;
+                sqlx::query("UPDATE bounties SET status = $1 WHERE id = $2").bind(&chain_status).bind(bounty_id).execute(&db.pool).await?;
                 change_details.push("applied to database".to_string());
             }
 
-            changes.push(BountyReconciliation {
-                bounty_id,
-                before_status: db_status,
-                after_status: chain_status,
-                changes: change_details,
-            });
+            changes.push(BountyReconciliation { bounty_id, before_status: db_status, after_status: chain_status, changes: change_details });
         }
     }
 
@@ -105,11 +90,7 @@ pub async fn reconcile_bounties(
 }
 
 /// Record a reconciliation audit entry
-pub async fn record_reconciliation_audit(
-    db: &Db,
-    changes: &[BountyReconciliation],
-    actor: &str,
-) -> Result<(), Box<dyn std::error::Error>> {
+pub async fn record_reconciliation_audit(db: &Db, changes: &[BountyReconciliation], actor: &str) -> Result<(), Box<dyn std::error::Error>> {
     for change in changes {
         let data = serde_json::json!({
             "bounty_id": change.bounty_id,
@@ -128,21 +109,13 @@ mod tests {
 
     #[test]
     fn event_gap_size_calculation() {
-        let gap = EventGap {
-            gap_start: 100,
-            gap_end: 150,
-            detected_at: Utc::now(),
-        };
+        let gap = EventGap { gap_start: 100, gap_end: 150, detected_at: Utc::now() };
         assert_eq!(gap.size(), 50);
     }
 
     #[test]
     fn event_gap_zero_size_when_equal() {
-        let gap = EventGap {
-            gap_start: 100,
-            gap_end: 100,
-            detected_at: Utc::now(),
-        };
+        let gap = EventGap { gap_start: 100, gap_end: 100, detected_at: Utc::now() };
         assert_eq!(gap.size(), 0);
     }
 
@@ -156,22 +129,14 @@ mod tests {
 
     #[test]
     fn small_gap_detection() {
-        let gap = EventGap {
-            gap_start: 1000,
-            gap_end: 1010,
-            detected_at: Utc::now(),
-        };
+        let gap = EventGap { gap_start: 1000, gap_end: 1010, detected_at: Utc::now() };
         assert_eq!(gap.size(), 10);
         assert!(gap.size() < 100); // Small gap
     }
 
     #[test]
     fn large_gap_out_of_retention() {
-        let gap = EventGap {
-            gap_start: 100,
-            gap_end: 500_000,
-            detected_at: Utc::now(),
-        };
+        let gap = EventGap { gap_start: 100, gap_end: 500_000, detected_at: Utc::now() };
         assert_eq!(gap.size(), 499_900);
         assert!(gap.size() > 100_000); // Out of retention
     }

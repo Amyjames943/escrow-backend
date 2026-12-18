@@ -47,7 +47,13 @@ pub struct PreparedRelease {
 
 impl Relayer {
     pub fn new(chain: SorobanChain, secret: &str) -> Result<Self, ChainError> {
-        Ok(Self { chain, signer: Signer::from_secret(secret)?, channels: None, confirm_wait: DEFAULT_RELAYER_CONFIRM_WAIT, fee_cap: 10_000 })
+        Ok(Self {
+            chain,
+            signer: Signer::from_secret(secret)?,
+            channels: None,
+            confirm_wait: DEFAULT_RELAYER_CONFIRM_WAIT,
+            fee_cap: 10_000,
+        })
     }
 
     /// Sets the inclusion-fee cap in stroops.
@@ -262,11 +268,7 @@ mod tests {
         // Builder order stays flexible: setting the wait does not clobber channels, and
         // vice versa. The runtime relies on this to apply both from Config in one chain.
         let secret = test_secret(2);
-        let r = Relayer::new(chain(), &secret)
-            .unwrap()
-            .with_channel_secrets(&[])
-            .unwrap()
-            .with_confirm_wait(Duration::from_millis(10));
+        let r = Relayer::new(chain(), &secret).unwrap().with_channel_secrets(&[]).unwrap().with_confirm_wait(Duration::from_millis(10));
         assert_eq!(r.confirm_wait, Duration::from_millis(10));
         assert!(r.channels.is_none());
     }
