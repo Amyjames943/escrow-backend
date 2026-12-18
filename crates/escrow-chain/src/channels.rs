@@ -48,6 +48,11 @@ impl ChannelPool {
         self.states().iter().filter(|s| **s == State::Quarantined).count()
     }
 
+    /// Public addresses of every channel account, for balance checks and alerts.
+    pub fn addresses(&self) -> Vec<String> {
+        self.signers.iter().map(|s| s.address()).collect()
+    }
+
     /// Leases an idle channel, or `None` when every channel is busy or quarantined.
     pub fn lease(self: &Arc<Self>) -> Option<Lease> {
         let mut st = self.states();
