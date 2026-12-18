@@ -24,6 +24,7 @@ pub enum Command {
     Topup { amount: i128 },
     Dispute { reason: String },
     Review,
+    Status,
     Help,
     Error(String),
 }
@@ -54,6 +55,9 @@ pub fn parse_command(body: &str) -> Option<Command> {
     }
     if head == "review" {
         return Some(Command::Review);
+    }
+    if head == "status" {
+        return Some(Command::Status);
     }
     if head == "dispute" {
         let reason = rest[1..].join(" ");
@@ -136,6 +140,7 @@ mod tests {
         assert_eq!(parse_command("/bounty"), Some(Command::Help));
         assert_eq!(parse_command("/bounty HELP"), Some(Command::Help));
         assert_eq!(parse_command("/bounty review"), Some(Command::Review));
+        assert_eq!(parse_command("/bounty Status"), Some(Command::Status));
         assert_eq!(
             parse_command("/bounty dispute the PR was never reviewed"),
             Some(Command::Dispute { reason: "the PR was never reviewed".into() })

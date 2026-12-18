@@ -104,6 +104,33 @@ Comments on GitHub issues and pull requests run commands that fund bounties, req
 - **Permission denied:** "Only the maintainer or an author of a linked PR can open a dispute."
 - **Missing reason:** "Please give a reason: `/bounty dispute <reason>`"
 
+## Check a bounty's status
+
+**Syntax:**
+```
+/bounty status
+```
+
+**Permission:** Anyone. Works on issues and pull requests.
+
+**What happens:**
+The bot replies with the state of the latest bounty on this issue and the next step. Links go to the
+funding page (`/fund/<link>`), the bounty page (`/b/<id>`) and the wallet page (`/me`) of the web app.
+
+| State | Log label | Reply says |
+|-------|-----------|-----------|
+| No bounty, issue open | `status:no-bounty` | How a collaborator with write access funds one (`/bounty 50 USDC 14d`) |
+| No bounty, issue closed | `status:closed-no-bounty` | There is nothing to fund or claim |
+| Requested, not yet funded | `status:awaiting-funding` | The amount and a **Fund this bounty** link, with its expiry (UTC) |
+| Open, issue open | `status:open` | Amount and deadline (UTC); open a PR that closes the issue to be paid |
+| Open, issue closed | `status:open-issue-closed` | Funds are still held; reopen the issue, or the maintainer can reclaim after the deadline at `/me` |
+| Merged PR, winner has no wallet | `status:missing-wallet` | **Link a wallet** at `/me`, and the deadline after which the maintainer may reclaim |
+| Merged PR, payout in progress | `status:paying` | The winning PR and the payout status (queued, submitted, ...) |
+| In dispute | `status:disputed` | Nothing moves until a human reviews it (within 48 hours) |
+| Paid out, refunded or resolved | `status:closed` | Which of the three, and that nothing is left to claim |
+
+Every reply about a funded bounty ends with a **Bounty details** link to `/b/<id>`.
+
 ## Get help
 
 **Syntax:**
@@ -122,6 +149,7 @@ The bot replies with a summary of available commands.
 **SkillEscrow commands**
 - `/bounty <amount> [USDC|XLM] [<days>d]` fund this issue, e.g. `/bounty 50 USDC 14d` (needs write access)
 - `/bounty dispute <reason>` flag a problem on a bountied issue
+- `/bounty status` show this issue's bounty and what happens next
 - `/bounty help`
 ```
 
@@ -146,6 +174,7 @@ Unrecognised "EURO". Usage: /bounty <amount> [USDC|XLM] [<days>d]
 **SkillEscrow commands**
 - `/bounty <amount> [USDC|XLM] [<days>d]` fund this issue, e.g. `/bounty 50 USDC 14d` (needs write access)
 - `/bounty dispute <reason>` flag a problem on a bountied issue
+- `/bounty status` show this issue's bounty and what happens next
 - `/bounty help`
 ```
 
@@ -201,6 +230,10 @@ Requests an AI review of a pull request linked to a bounty. PRs only; needs writ
 ## `/bounty dispute <reason>`
 
 Flags a problem on a bountied issue. Only the maintainer or an author of a linked PR can open a dispute.
+
+## `/bounty status`
+
+Shows the bounty's state and the next step, with links. Anyone can use it; see "Check a bounty's status" above.
 
 ## `/bounty help`
 
