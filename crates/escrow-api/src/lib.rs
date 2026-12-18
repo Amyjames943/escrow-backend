@@ -115,7 +115,6 @@ pub fn router(state: AppState) -> Router {
         .route("/admin/audit", get(admin::list_audit))
         .route("/admin/audit/verify", get(admin::verify_audit))
         .route("/admin/repos/{id}/ai-reviews", put(admin::set_ai_reviews))
-        .route("/admin/audit/verify", get(admin::verify_audit))
         .route("/github/webhooks", post(webhook::receive).layer(DefaultBodyLimit::max(WEBHOOK_BODY_LIMIT)))
         .fallback(|| async { ApiError::not_found("route") })
         .layer(DefaultBodyLimit::max(BODY_LIMIT))

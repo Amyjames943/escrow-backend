@@ -189,7 +189,7 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/", post(create))
         .route("/", get_handler(list))
-        .route("/:id", get_handler(get_subscription))
-        .route("/:id", post(update))
-        .route("/:id", delete_handler(delete_subscription))
+        .route("/{id}", get_handler(get_subscription))
+        .route("/{id}", post(update))
+        .route("/{id}", delete_handler(delete_subscription))
 }

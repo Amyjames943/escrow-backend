@@ -896,7 +896,7 @@ async fn a_renamed_repository_shows_its_new_issue_urls_on_the_detail_and_earning
         (Some("https://github.com/acme/gadgets/issues/3"), Some("acme/gadgets"))
     );
     let earnings = call(&e.app, Method::GET, "/me/earnings", &contributor.hdrs(false), None).await;
-    assert_eq!(earnings.body[0]["bounty"]["issueUrl"], "https://github.com/acme/gadgets/issues/3");
+    assert_eq!(earnings.body["items"][0]["bounty"]["issueUrl"], "https://github.com/acme/gadgets/issues/3");
     let listed = get(&e, "/bounties").await;
     assert_eq!(listed.body["items"][0]["issueUrl"], "https://github.com/acme/gadgets/issues/3");
 }
