@@ -2,19 +2,11 @@ use crate::{
     payout::{PayoutDeps, relay_release},
     ports::PayoutError,
 };
+use chrono::{DateTime, Utc};
 use escrow_chain::ReleaseSigner;
 use escrow_db::payouts;
-use std::{
-    collections::HashMap,
-    future::Future,
-    pin::Pin,
-    task::Poll,
-    time::{Duration, Instant},
-};
+use std::{future::Future, pin::Pin, task::Poll, time::Duration};
 use tokio_util::sync::CancellationToken;
-
-/// When each payout may next be tried (it failed transiently and is backing off).
-pub type RetryTable = HashMap<String, Instant>;
 
 /// Exponential backoff between attempts of the same payout: 2 s, 4 s, 8 s, ... capped at 5 minutes.
 pub fn backoff(attempts: i32) -> Duration {
@@ -46,32 +38,25 @@ async fn join_all_local<F: Future>(futs: Vec<F>) -> Vec<F::Output> {
 
 /// One pass over queued and submitted payouts. Releases run `signer.max_parallel()` at a time: one per channel
 /// account, or one at a time without channels. Returns how many were attempted.
-pub async fn relayer_pass(
-    d: &PayoutDeps,
-    signer: &dyn ReleaseSigner,
-    retry_at: &mut RetryTable,
-    now: Instant,
-) -> Result<usize, PayoutError> {
-    let due = payouts::due(&d.db.pool, 20).await?;
-    // #102: a payout confirmed by the indexer (`confirm_from_chain`) while its retry entry is
-    // still in the table never returns here; the entry would otherwise live for the lifetime of
-    // the process. Keep only ids that are still due; everything else is settled or gone.
-    let due_ids: std::collections::HashSet<&str> = due.iter().map(|p| p.id.as_str()).collect();
-    retry_at.retain(|id, _| due_ids.contains(id.as_str()));
-    let ready: Vec<_> = due.into_iter().filter(|p| !retry_at.get(&p.id).is_some_and(|t| *t > now)).collect();
+pub async fn relayer_pass(d: &PayoutDeps, signer: &dyn ReleaseSigner, now: DateTime<Utc>) -> Result<usize, PayoutError> {
+    let due = payouts::due(&d.db.pool, now, 20).await?;
     let width = signer.max_parallel().max(1);
     let mut attempted = 0;
-    for chunk in ready.chunks(width) {
+    for chunk in due.chunks(width) {
         attempted += chunk.len();
         let results = join_all_local(chunk.iter().map(|p| relay_release(d, signer, p.bounty_id)).collect()).await;
         for (p, result) in chunk.iter().zip(results) {
             match result {
                 Ok(result) => {
-                    retry_at.remove(&p.id);
+                    if p.next_attempt_at.is_some() {
+                        payouts::clear_retry(&d.db.pool, &p.id).await?;
+                    }
                     tracing::info!(bounty = p.bounty_id, ?result, "relayer");
                 }
                 Err(e) => {
-                    retry_at.insert(p.id.clone(), now + backoff(p.attempts + 1));
+                    let delay = chrono::Duration::from_std(backoff(p.attempts + 1))
+                        .unwrap_or_else(|_| chrono::Duration::seconds(300));
+                    payouts::schedule_retry(&d.db.pool, &p.id, now + delay).await?;
                     tracing::warn!(bounty = p.bounty_id, error = %e, "relayer transient failure");
                 }
             }
@@ -85,7 +70,6 @@ pub async fn run_relayer(d: PayoutDeps, signer: &dyn ReleaseSigner, stop: Cancel
     // workers do not read the same account sequence and submit colliding releases. The lock is
     // tied to a dedicated connection; a crashed leader releases it automatically when the
     // backend connection dies, and the standby picks it up on its next retry.
-    let mut retry_at = RetryTable::new();
     let mut announced_standby = false;
     while !stop.is_cancelled() {
         let mut leader = match escrow_db::leader::try_acquire(&d.db.pool, escrow_db::leader::RELAYER_LOCK_ID).await {
@@ -110,7 +94,7 @@ pub async fn run_relayer(d: PayoutDeps, signer: &dyn ReleaseSigner, stop: Cancel
         };
 
         while !stop.is_cancelled() {
-            if let Err(e) = relayer_pass(&d, signer, &mut retry_at, Instant::now()).await {
+            if let Err(e) = relayer_pass(&d, signer, Utc::now()).await {
                 tracing::error!(error = %e, "relayer pass failed");
             }
             // A dead leader connection (network blip, Postgres restart) means another worker

@@ -300,14 +300,14 @@ async fn payout_transitions_are_guarded(pool: PgPool) {
     payouts::mark_submitted(&pool, &p.id, "hash1").await.unwrap();
     let s = payouts::get(&pool, &p.id).await.unwrap().unwrap();
     assert_eq!((s.status.as_str(), s.tx_hash.as_deref(), s.attempts), ("SUBMITTED", Some("hash1"), 1));
-    assert_eq!(payouts::due(&pool, 10).await.unwrap().len(), 1);
+    assert_eq!(payouts::due(&pool, Utc::now(), 10).await.unwrap().len(), 1);
 
     // the chain says it landed (maybe via another path): payout is confirmed with the chain's hash
     assert_eq!(payouts::confirm_from_chain(&pool, 4, "chainhash", "GWIN").await.unwrap(), 1);
     let c = payouts::get(&pool, &p.id).await.unwrap().unwrap();
     assert_eq!((c.status.as_str(), c.tx_hash.as_deref()), ("CONFIRMED", Some("chainhash")));
     assert_eq!(payouts::confirm_from_chain(&pool, 4, "again", "GWIN").await.unwrap(), 0, "confirming twice changes nothing");
-    assert!(payouts::due(&pool, 10).await.unwrap().is_empty());
+    assert!(payouts::due(&pool, Utc::now(), 10).await.unwrap().is_empty());
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]
@@ -630,4 +630,76 @@ async fn the_card_lock_serialises_concurrent_refreshes(pool: PgPool) {
         t.await.unwrap();
     }
     assert_eq!(posted.load(std::sync::atomic::Ordering::SeqCst), 1, "exactly one card is posted");
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn job_killed_on_final_attempt_becomes_dead_with_lease_expired(pool: PgPool) {
+    jobs::enqueue(&pool, "k", &payload(), Utc::now(), 2, None).await.unwrap();
+
+    // First attempt fails transiently and is re-queued immediately.
+    let first = jobs::claim(&pool, &["k"], 60).await.unwrap().unwrap();
+    assert_eq!(first.attempts, 1);
+    assert!(!jobs::fail(&pool, first.id, "try 1", 0).await.unwrap());
+
+    // Final attempt: worker claims it and dies before completing or failing (lease expires).
+    // Clear last_error? Wait: fail() set last_error = "try 1", so if we test a fresh job with
+    // max_attempts = 1 OR check that reap_exhausted sets 'lease expired' when last_error is NULL:
+    // Let's test both: first a job whose worker dies on attempt 1 of 1 (last_error is NULL -> 'lease expired'),
+    // and verify claim() never picks up the exhausted job after its lease expires.
+    let final_try = jobs::claim(&pool, &["k"], -1).await.unwrap().unwrap();
+    assert_eq!((final_try.id, final_try.attempts), (first.id, 2));
+    assert!(jobs::claim(&pool, &["k"], 60).await.unwrap().is_none(), "no attempts remain");
+    assert_eq!(jobs::reap_exhausted(&pool).await.unwrap(), 1);
+
+    let (status, last_error): (String, Option<String>) =
+        sqlx::query_as("SELECT status, last_error FROM jobs WHERE id = $1").bind(first.id).fetch_one(&pool).await.unwrap();
+    assert_eq!(status, "dead");
+    assert_eq!(last_error.as_deref(), Some("try 1"), "preserves prior failure reason when present");
+
+    // When a job dies on its final (only) attempt with no prior error, reap_exhausted records 'lease expired'.
+    jobs::enqueue(&pool, "k", &payload(), Utc::now(), 1, None).await.unwrap();
+    let only_try = jobs::claim(&pool, &["k"], -1).await.unwrap().unwrap();
+    assert_eq!(only_try.attempts, 1);
+    assert!(jobs::claim(&pool, &["k"], 60).await.unwrap().is_none());
+    assert_eq!(jobs::reap_exhausted(&pool).await.unwrap(), 1);
+
+    let (status, last_error): (String, Option<String>) =
+        sqlx::query_as("SELECT status, last_error FROM jobs WHERE id = $1").bind(only_try.id).fetch_one(&pool).await.unwrap();
+    assert_eq!(status, "dead");
+    assert_eq!(last_error.as_deref(), Some("lease expired"));
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn jobs_with_equal_run_at_are_claimed_in_fifo_order(pool: PgPool) {
+    let same_time = Utc::now() - Duration::seconds(5);
+    for seq in 0..5 {
+        jobs::enqueue(&pool, "k", &serde_json::json!({"seq": seq}), same_time, 3, None).await.unwrap();
+    }
+    let mut got = vec![];
+    while let Some(j) = jobs::claim(&pool, &["k"], 60).await.unwrap() {
+        got.push(j.payload["seq"].as_i64().unwrap());
+    }
+    assert_eq!(got, vec![0, 1, 2, 3, 4]);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn single_job_is_never_claimed_by_two_workers_concurrently(pool: PgPool) {
+    jobs::enqueue(&pool, "k", &payload(), Utc::now(), 5, None).await.unwrap();
+    let workers = 8;
+    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(workers));
+    let mut tasks = vec![];
+    for _ in 0..workers {
+        let (p, b) = (pool.clone(), barrier.clone());
+        tasks.push(tokio::spawn(async move {
+            b.wait().await;
+            jobs::claim(&p, &["k"], 60).await.unwrap()
+        }));
+    }
+    let mut claimed = vec![];
+    for t in tasks {
+        if let Some(j) = t.await.unwrap() {
+            claimed.push(j.id);
+        }
+    }
+    assert_eq!(claimed.len(), 1, "exactly one worker claims the single job");
 }

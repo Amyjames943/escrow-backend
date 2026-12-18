@@ -6,14 +6,13 @@ use escrow_chain::{ChainBounty, ChainError, ChainReader, ContractConfig, Release
 use escrow_core::{BountyStatus, PayoutStatus};
 use escrow_db::{Db, MIGRATOR, bounties, github, payouts, users};
 use escrow_payouts::{
-    Advance, MAX_ATTEMPTS, MergeOutcome, Notifier, PayoutDeps, PayoutError, RelayResult, RetryTable, advance, on_merge, on_wallet_linked,
+    Advance, MAX_ATTEMPTS, MergeOutcome, Notifier, PayoutDeps, PayoutError, RelayResult, advance, on_merge, on_wallet_linked,
     relay_release, relayer_pass, sweep_pending_wallets,
 };
 use sqlx::PgPool;
 use std::{
     collections::{HashMap, VecDeque},
     sync::{Arc, Mutex},
-    time::Instant,
 };
 
 const MAINTAINER: &str = "GMAINTAINER";
@@ -264,7 +263,7 @@ async fn without_relayer_opt_in_the_maintainer_must_sign(pool: PgPool) {
     on_merge(&e.d, 4, 7, 900).await.unwrap();
     assert_eq!(status(&pool).await, "AWAITING_MAINTAINER");
     assert_eq!(e.notes.all(), ["The maintainer must release this bounty at https://app.example/b/4."]);
-    assert!(payouts::due(&pool, 10).await.unwrap().is_empty(), "the relayer never touches it");
+    assert!(payouts::due(&pool, Utc::now(), 10).await.unwrap().is_empty(), "the relayer never touches it");
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]
@@ -650,24 +649,21 @@ async fn an_undecodable_rejection_fails_at_once(pool: PgPool) {
 async fn a_pass_pays_queued_payouts_and_backs_off_failures(pool: PgPool) {
     let e = env(pool.clone()).await;
     queued(&e).await;
-    let mut retry = RetryTable::new();
-    let t0 = Instant::now();
+    let t0 = Utc::now();
 
     e.signer.submits.lock().unwrap().push_back(Err(ChainError::Busy));
-    assert_eq!(relayer_pass(&e.d, &*e.signer, &mut retry, t0).await.unwrap(), 1);
-    assert_eq!(retry.len(), 1, "the failed payout is backing off");
+    assert_eq!(relayer_pass(&e.d, &*e.signer, t0).await.unwrap(), 1);
+    let p = payouts::for_bounty(&pool, 4).await.unwrap().unwrap();
+    assert!(p.next_attempt_at.is_some_and(|at| at > t0), "the failed payout is backing off");
 
-    // too soon: skipped
-    assert_eq!(relayer_pass(&e.d, &*e.signer, &mut retry, t0 + std::time::Duration::from_secs(1)).await.unwrap(), 0);
+    // too soon: skipped (also proves the retry schedule survives a restart with no in-memory state)
+    assert_eq!(relayer_pass(&e.d, &*e.signer, t0 + Duration::seconds(1)).await.unwrap(), 0);
     // after the backoff: tried again and paid
-    assert_eq!(relayer_pass(&e.d, &*e.signer, &mut retry, t0 + std::time::Duration::from_secs(60)).await.unwrap(), 1);
-    assert!(retry.is_empty());
+    assert_eq!(relayer_pass(&e.d, &*e.signer, t0 + Duration::seconds(60)).await.unwrap(), 1);
+    let p = payouts::for_bounty(&pool, 4).await.unwrap().unwrap();
+    assert!(p.next_attempt_at.is_none());
     assert_eq!(status(&pool).await, "CONFIRMED");
-    assert_eq!(
-        relayer_pass(&e.d, &*e.signer, &mut retry, t0 + std::time::Duration::from_secs(120)).await.unwrap(),
-        0,
-        "nothing left to do"
-    );
+    assert_eq!(relayer_pass(&e.d, &*e.signer, t0 + Duration::seconds(120)).await.unwrap(), 0, "nothing left to do");
 }
 
 /// #105: a full relayed release leaves an audit trail - PENDING_WALLET → QUEUED → SUBMITTED
@@ -717,37 +713,26 @@ async fn a_rejected_release_audits_the_failed_transition_with_the_error(pool: Pg
     assert!(failed.data["error"].as_str().unwrap_or("").contains("#17"), "error is in the audit entry: {}", failed.data);
 }
 
-/// #102: a payout that the indexer confirmed while the row was backing off must not keep its
-/// RetryTable entry alive forever. The next pass should prune ids whose payouts are no longer
-/// returned by `payouts::due` (confirmed, refunded, deleted - anything).
+/// #102 / #98: a payout that the indexer confirmed while the row was backing off is no longer
+/// returned by `payouts::due`, and its `next_attempt_at` is cleared.
 #[sqlx::test(migrator = "MIGRATOR")]
-async fn retry_table_entries_for_no_longer_due_payouts_are_pruned(pool: PgPool) {
+async fn confirmed_payout_clears_retry_schedule_and_is_not_due(pool: PgPool) {
     let e = env(pool.clone()).await;
     queued(&e).await;
-    let mut retry = RetryTable::new();
-    let t0 = Instant::now();
+    let t0 = Utc::now();
 
-    // First pass: a transient failure parks the payout in the retry table.
+    // First pass: a transient failure persists next_attempt_at.
     e.signer.submits.lock().unwrap().push_back(Err(ChainError::Busy));
-    assert_eq!(relayer_pass(&e.d, &*e.signer, &mut retry, t0).await.unwrap(), 1);
-    assert_eq!(retry.len(), 1, "the failed payout is backing off");
-    let payout_id = payouts::for_bounty(&pool, 4).await.unwrap().unwrap().id;
-    assert!(retry.contains_key(&payout_id));
+    assert_eq!(relayer_pass(&e.d, &*e.signer, t0).await.unwrap(), 1);
+    let p = payouts::for_bounty(&pool, 4).await.unwrap().unwrap();
+    assert!(p.next_attempt_at.is_some());
 
-    // Simulate the indexer confirming the payout from a release event while the row was
-    // waiting: status moves to CONFIRMED, `payouts::due` no longer returns it.
+    // Simulate the indexer confirming the payout from a release event while the row was waiting.
     payouts::confirm_from_chain(&pool, 4, "e2e-tx", WINNER).await.unwrap();
-    assert_eq!(status(&pool).await, "CONFIRMED");
-
-    // The next pass must prune the stale entry even if the clock has not advanced past the
-    // backoff window. With no due payouts there is no work to attempt, but the hygiene step
-    // runs regardless of whether the backoff has elapsed.
-    assert_eq!(
-        relayer_pass(&e.d, &*e.signer, &mut retry, t0 + std::time::Duration::from_secs(1)).await.unwrap(),
-        0,
-        "nothing due"
-    );
-    assert!(retry.is_empty(), "stale entry pruned - was: {retry:?}");
+    let p = payouts::for_bounty(&pool, 4).await.unwrap().unwrap();
+    assert_eq!(p.status, "CONFIRMED");
+    assert!(p.next_attempt_at.is_none());
+    assert_eq!(relayer_pass(&e.d, &*e.signer, t0 + Duration::seconds(1)).await.unwrap(), 0, "nothing due");
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]
@@ -779,8 +764,60 @@ async fn one_bad_payout_does_not_block_the_others(pool: PgPool) {
     e.chain.put(5, BountyStatus::Open, true, None);
     on_merge(&e.d, 5, 11, 900).await.unwrap();
     e.signer.submits.lock().unwrap().push_back(Err(ChainError::Busy)); // the first one stumbles
-    let mut retry = RetryTable::new();
-    assert_eq!(relayer_pass(&e.d, &*e.signer, &mut retry, Instant::now()).await.unwrap(), 2);
+    assert_eq!(relayer_pass(&e.d, &*e.signer, Utc::now()).await.unwrap(), 2);
     let paid = payouts::by_status(&pool, PayoutStatus::Confirmed, 10).await.unwrap();
     assert_eq!(paid.len(), 1, "the second was paid despite the first failing");
+}
+
+/// #98: if the 20 oldest payouts are backing off, newer payouts must still be fetched and attempted.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn backing_off_oldest_twenty_payouts_do_not_starve_newer_five(pool: PgPool) {
+    let e = env(pool.clone()).await;
+    contributor(&pool, 900, Some(WINNER)).await;
+    let t0 = Utc::now();
+
+    for idx in 0..25i64 {
+        let bounty_id = 100 + idx;
+        bounties::insert(
+            &pool,
+            &bounties::NewBounty {
+                id: bounty_id,
+                repo_id: 10,
+                issue_number: 100 + idx as i32,
+                issue_url: "u",
+                maintainer: MAINTAINER,
+                maintainer_github_id: None,
+                token: "CTOKEN",
+                amount: 1,
+                fee_bps: 300,
+                deadline: t0 + Duration::days(1),
+                relayer_allowed: true,
+                fund_tx: "f",
+                created_at: t0,
+                last_event_id: "e",
+            },
+        )
+        .await
+        .unwrap();
+        e.chain.put(bounty_id, BountyStatus::Open, true, None);
+        on_merge(&e.d, bounty_id, 200 + idx as i32, 900).await.unwrap();
+
+        let payout = payouts::for_bounty(&pool, bounty_id).await.unwrap().unwrap();
+        // Order created_at deterministically so payouts 0..20 are strictly older than 20..25.
+        sqlx::query("UPDATE payouts SET created_at = $2 WHERE id = $1")
+            .bind(&payout.id)
+            .bind(t0 + Duration::seconds(idx))
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        if idx < 20 {
+            payouts::schedule_retry(&pool, &payout.id, t0 + Duration::minutes(5)).await.unwrap();
+        }
+    }
+
+    assert_eq!(relayer_pass(&e.d, &*e.signer, t0).await.unwrap(), 5);
+    let confirmed = payouts::by_status(&pool, PayoutStatus::Confirmed, 30).await.unwrap();
+    assert_eq!(confirmed.len(), 5, "all 5 non-backing-off payouts were paid");
+    assert!(confirmed.iter().all(|p| p.bounty_id >= 120));
 }

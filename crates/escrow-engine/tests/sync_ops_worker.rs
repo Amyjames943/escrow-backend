@@ -654,6 +654,9 @@ async fn exhausted_expired_lease_is_reaped_on_alerts_tick(pool: PgPool) {
     run_alerts_tick(&worker(&w, None)).await;
     assert_eq!(jobs::count_dead(&pool).await.unwrap(), 1);
     assert_eq!(status_of(&pool, kinds::WEBHOOK).await, ["dead"]);
+    let last_error: Option<String> =
+        sqlx::query_scalar("SELECT last_error FROM jobs WHERE kind = $1").bind(kinds::WEBHOOK).fetch_one(&pool).await.unwrap();
+    assert_eq!(last_error.as_deref(), Some("lease expired"));
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]
