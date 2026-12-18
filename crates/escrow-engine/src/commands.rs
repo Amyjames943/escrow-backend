@@ -2,48 +2,25 @@
 
 use crate::{error::EngineError, ports::ReviewScheduler};
 use chrono::{DateTime, Duration, Utc};
-use escrow_core::{BountyStatus, PayoutStatus};
 use escrow_core::{
+    BountyStatus, PayoutStatus, TokenRegistry,
     amounts::display,
-    command::{Command, DEFAULT_DAYS, TokenSymbol, parse_command},
+    command::{Command, DEFAULT_DAYS, parse_command},
     security::random_b64url,
 };
 use escrow_db::{Db, audit, bounties, disputes, github, intents, payouts, prs};
 use escrow_github::{GithubApi, payloads::IssueCommentEvent};
 use std::sync::Arc;
 
-/// Contract ids of the tokens bounties can be paid in, and the per-bounty limits (base units).
-#[derive(Clone)]
-pub struct TokenTable {
-    pub usdc: Option<String>,
-    pub xlm: Option<String>,
-    pub min: i128,
-    pub max: i128,
-}
-
-impl TokenTable {
-    fn address(&self, t: TokenSymbol) -> Option<&str> {
-        match t {
-            TokenSymbol::Usdc => self.usdc.as_deref().filter(|a| !a.is_empty()),
-            TokenSymbol::Xlm => self.xlm.as_deref().filter(|a| !a.is_empty()),
-        }
-    }
-
-    /// `USDC` / `XLM` for a configured token contract, else the contract id itself.
-    fn symbol<'a>(&self, address: &'a str) -> &'a str {
-        match [TokenSymbol::Usdc, TokenSymbol::Xlm].into_iter().find(|t| self.address(*t) == Some(address)) {
-            Some(t) => t.as_str(),
-            None => address,
-        }
-    }
-}
-
 #[derive(Clone)]
 pub struct CommandDeps {
     pub db: Db,
     pub gh: Arc<dyn GithubApi>,
     pub web_url: String,
-    pub tokens: TokenTable,
+    pub tokens: TokenRegistry,
+    /// Per-bounty amount limits in base units.
+    pub min_amount: i128,
+    pub max_amount: i128,
     pub min_days: u32,
     pub max_days: u32,
     /// where `/bounty review` sends its request (absent when AI review is off)
@@ -184,8 +161,8 @@ pub async fn handle_issue_comment(d: &CommandDeps, ev: &IssueCommentEvent) -> Re
                 reply(format!("{} bounties are not enabled on this deployment.", token.as_str())).await?;
                 return Ok("rejected:token".into());
             };
-            if amount < d.tokens.min || amount > d.tokens.max {
-                reply(format!("Amount must be between {} and {} {}.", display(d.tokens.min, 0), display(d.tokens.max, 0), token.as_str()))
+            if amount < d.min_amount || amount > d.max_amount {
+                reply(format!("Amount must be between {} and {} {}.", display(d.min_amount, 0), display(d.max_amount, 0), token.as_str()))
                     .await?;
                 return Ok("rejected:amount".into());
             }
@@ -239,8 +216,8 @@ pub async fn handle_issue_comment(d: &CommandDeps, ev: &IssueCommentEvent) -> Re
                 reply("This bounty is not open, so it cannot be topped up.".into()).await?;
                 return Ok("rejected:not-open".into());
             }
-            if amount < d.tokens.min || amount > d.tokens.max {
-                reply(format!("Amount must be between {} and {}.", display(d.tokens.min, 0), display(d.tokens.max, 0))).await?;
+            if amount < d.min_amount || amount > d.max_amount {
+                reply(format!("Amount must be between {} and {}.", display(d.min_amount, 0), display(d.max_amount, 0))).await?;
                 return Ok("rejected:amount".into());
             }
             if !WRITERS.contains(&d.gh.get_permission(inst, repo, login).await?.as_str()) {
@@ -249,17 +226,17 @@ pub async fn handle_issue_comment(d: &CommandDeps, ev: &IssueCommentEvent) -> Re
             }
             let current: i128 = b.amount.parse().unwrap_or(0);
             let new_total = current.saturating_add(amount);
-            if new_total > d.tokens.max {
+            if new_total > d.max_amount {
                 reply(format!(
                     "A {} top-up would take the bounty to {}, above the maximum of {}.",
                     display(amount, 2),
                     display(new_total, 2),
-                    display(d.tokens.max, 2)
+                    display(d.max_amount, 2)
                 ))
                 .await?;
                 return Ok("rejected:amount".into());
             }
-            let remaining = d.tokens.max - new_total;
+            let remaining = d.max_amount - new_total;
 
             let id = random_b64url::<24>();
             let expires_at = (d.now)() + Duration::hours(24);
@@ -306,7 +283,7 @@ async fn status_reply(d: &CommandDeps, ev: &IssueCommentEvent) -> Result<(&'stat
                 format!(
                     "A bounty of **{} {}** was requested but is not funded yet. [Fund this bounty]({web}/fund/{}) to activate it (link valid until {} UTC).",
                     display(i.amount.parse().unwrap_or(0), 2),
-                    d.tokens.symbol(&i.token),
+                    d.tokens.symbol_for(&i.token),
                     i.id,
                     i.expires_at.format("%Y-%m-%d %H:%M"),
                 ),
@@ -322,7 +299,7 @@ async fn status_reply(d: &CommandDeps, ev: &IssueCommentEvent) -> Result<(&'stat
         });
     };
 
-    let amount = format!("**{} {}**", display(b.amount_i128(), 2), d.tokens.symbol(&b.token));
+    let amount = format!("**{} {}**", display(b.amount_i128(), 2), d.tokens.symbol_for(&b.token));
     let details = format!("[Bounty details]({web}/b/{})", b.id);
     let deadline = b.deadline.format("%Y-%m-%d %H:%M");
     let payout = payouts::for_bounty(&d.db.pool, b.id).await?;

@@ -10,6 +10,8 @@ pub enum TokenSymbol {
 }
 
 impl TokenSymbol {
+    pub const ALL: [Self; 2] = [Self::Usdc, Self::Xlm];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Usdc => "USDC",

@@ -11,12 +11,12 @@ use chrono::{Duration, Utc};
 use ed25519_dalek::{Signer as _, SigningKey};
 use escrow_api::{AppState, limiter::RateLimiter, login::GithubLogin, metrics::Metrics, router, state::ApiConfig};
 use escrow_core::{
-    BountyStatus, PayoutStatus,
+    BountyStatus, PayoutStatus, TokenRegistry,
     oauth::{OAUTH_COOKIE, SESSION_COOKIE, clear_cookie},
     security::{csrf_token, hash_session_id, hmac_hex, sep53_hash},
 };
 use escrow_db::{Db, MIGRATOR, audit, bounties, disputes, intents, payouts, prs, sessions, users};
-use escrow_engine::sync::{GithubNotifier, Tokens};
+use escrow_engine::sync::GithubNotifier;
 use escrow_github::{GithubUser, OAuthError};
 use escrow_payouts::PayoutDeps;
 use escrow_testkit::{FakeChain, FakeGithub, FakeTxBuilder, seed};
@@ -89,7 +89,7 @@ fn env_with_lag(pool: PgPool, with_login: bool, admins: Vec<i64>, check_indexer_
             trust_proxy_hops: 1,
             metrics_token: None,
             explorer_tx_template: "https://explorer.example/tx/{hash}".into(),
-            tokens: Tokens { usdc: "CUSDC".into(), xlm: "CTOKEN".into() },
+            tokens: TokenRegistry::new(Some("CUSDC"), Some("CTOKEN")),
             network: "testnet".into(),
             check_indexer_lag,
         }),
@@ -1793,7 +1793,7 @@ async fn spoofed_left_most_x_forwarded_for_cannot_bypass_rate_limit_when_trust_p
             trust_proxy_hops: 1,
             metrics_token: None,
             explorer_tx_template: "https://explorer.example/tx/{hash}".into(),
-            tokens: Tokens { usdc: "CUSDC".into(), xlm: "CTOKEN".into() },
+            tokens: TokenRegistry::new(Some("CUSDC"), Some("CTOKEN")),
             network: "testnet".into(),
             check_indexer_lag: true,
         }),

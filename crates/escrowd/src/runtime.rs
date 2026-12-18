@@ -7,17 +7,17 @@ use chrono::{Duration as Chrono, Utc};
 use escrow_ai::{AnthropicModel, ReviewDeps, run_pr_review};
 use escrow_api::{ApiConfig, AppState, limiter::RateLimiter, login::RealLogin, metrics::Metrics};
 use escrow_chain::{ChainReader, ChainSettings, EventSource, Relayer, ReleaseSigner, SorobanChain, TxBuilder};
-use escrow_core::config::Config;
+use escrow_core::{TokenRegistry, config::Config};
 use escrow_db::Db;
 use escrow_engine::{
-    commands::{CommandDeps, TokenTable},
+    commands::CommandDeps,
     dispatch::DispatchDeps,
     indexer::IndexerDeps,
     jobs::JobReviewScheduler,
     ops::AlertSender,
     ports::{ReviewFailure, ReviewRunner, ReviewScheduler},
     pulls::PullDeps,
-    sync::{GithubNotifier, SyncDeps, Tokens},
+    sync::{GithubNotifier, SyncDeps},
     worker::WorkerDeps,
 };
 use escrow_github::{
@@ -84,6 +84,7 @@ impl ReviewRunner for AiRunner {
 
 pub struct Runtime {
     pub cfg: Config,
+    pub tokens: TokenRegistry,
     pub db: Db,
     pub chain: SorobanChain,
     pub gh: Arc<dyn GithubApi>,
@@ -121,12 +122,13 @@ pub async fn connect(cfg: Config, migrate: bool) -> Result<Runtime> {
         None => None,
     };
     let ai_enabled = github_configured && cfg.anthropic_api_key.is_some();
-    Ok(Runtime { cfg, db, chain, gh, github_configured, relayer, ai_enabled })
+    let tokens = cfg.tokens();
+    Ok(Runtime { cfg, tokens, db, chain, gh, github_configured, relayer, ai_enabled })
 }
 
 impl Runtime {
-    pub fn tokens(&self) -> Tokens {
-        Tokens { usdc: self.cfg.token_usdc.clone(), xlm: self.cfg.token_xlm.clone() }
+    pub fn tokens(&self) -> TokenRegistry {
+        self.tokens.clone()
     }
 
     fn scheduler(&self) -> Option<Arc<dyn ReviewScheduler>> {
@@ -171,12 +173,9 @@ impl Runtime {
                 db: self.db.clone(),
                 gh: self.gh.clone(),
                 web_url: self.cfg.web_public_url.clone(),
-                tokens: TokenTable {
-                    usdc: Some(self.cfg.token_usdc.clone()),
-                    xlm: Some(self.cfg.token_xlm.clone()),
-                    min: self.cfg.token_min * unit,
-                    max: self.cfg.token_max * unit,
-                },
+                tokens: self.tokens(),
+                min_amount: self.cfg.token_min * unit,
+                max_amount: self.cfg.token_max * unit,
                 min_days: self.cfg.min_days,
                 max_days: self.cfg.max_days,
                 reviews: self.scheduler(),

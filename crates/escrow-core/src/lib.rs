@@ -16,9 +16,11 @@ pub mod oauth;
 pub mod refs;
 pub mod security;
 pub mod status;
+pub mod tokens;
 
 pub use amounts::{AmountError, TOKEN_DECIMALS, from_base_units, to_base_units};
 pub use status::{BountyStatus, DisputeStatus, PayoutStatus, StatusKind};
+pub use tokens::TokenRegistry;
 
 /// Sent by every outbound HTTP client, so a provider can tell which release made a request.
 pub const USER_AGENT: &str = concat!("skillescrow-backend/", env!("CARGO_PKG_VERSION"));

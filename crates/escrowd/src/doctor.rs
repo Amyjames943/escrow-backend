@@ -304,12 +304,14 @@ pub async fn run(cfg: Config, as_json: bool) -> Result<()> {
     if let Some(app) = &cfg.github {
         check_github(&mut r, app).await;
     }
-    for (symbol, id) in [("USDC", &cfg.token_usdc), ("XLM", &cfg.token_xlm)] {
+    let tokens = cfg.tokens();
+    for symbol in escrow_core::command::TokenSymbol::ALL {
+        let id = tokens.address_or_empty(symbol);
         let lookup = match &chain {
             Some(chain) if !id.is_empty() => Some(chain.get_token(id).await),
             _ => None,
         };
-        check_token(&mut r, symbol, id, lookup);
+        check_token(&mut r, symbol.as_str(), id, lookup);
     }
     if cfg.anthropic_api_key.is_some() {
         r.ok("ai review", format!("enabled ({})", cfg.ai_model));

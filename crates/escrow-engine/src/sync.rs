@@ -5,6 +5,7 @@ use crate::error::EngineError;
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use escrow_core::{
+    TokenRegistry,
     amounts::display,
     card::{CardInput, label_for, render_card},
     criteria::parse_criteria,
@@ -32,31 +33,12 @@ async fn active_repo(pool: &PgPool, bounty_id: i64) -> Result<Option<(Bounty, Re
     Ok(Some((bounty, repo)))
 }
 
-/// Token contract ids, to show symbols instead of addresses.
-#[derive(Clone, Default)]
-pub struct Tokens {
-    pub usdc: String,
-    pub xlm: String,
-}
-
-impl Tokens {
-    pub fn symbol_for(&self, token: &str) -> String {
-        if !self.usdc.is_empty() && token == self.usdc {
-            "USDC".into()
-        } else if !self.xlm.is_empty() && token == self.xlm {
-            "XLM".into()
-        } else {
-            format!("{}…", &token[..token.len().min(4)])
-        }
-    }
-}
-
 #[derive(Clone)]
 pub struct SyncDeps {
     pub db: Db,
     pub gh: Arc<dyn GithubApi>,
     pub web_url: String,
-    pub tokens: Tokens,
+    pub tokens: TokenRegistry,
     /// `https://explorer/.../{hash}`
     pub explorer_template: String,
     pub refund_grace: Duration,
@@ -477,15 +459,5 @@ mod tests {
             wallet_reminder_body("octocat", "4.85", "USDC", 7, "https://app.example", when),
             "@octocat your merged PR is waiting for a wallet. **4.85 USDC** is held for you. Link a wallet at https://app.example/me to receive it. If no wallet is linked before 2026-11-20 12:00 UTC, the maintainer may reclaim the funds (bounty #7)."
         );
-    }
-
-    #[test]
-    fn symbols_fall_back_to_a_short_id() {
-        let t = Tokens { usdc: "CUSDC".into(), xlm: "CXLM".into() };
-        assert_eq!(
-            (t.symbol_for("CUSDC").as_str(), t.symbol_for("CXLM").as_str(), t.symbol_for("CABCDEF").as_str()),
-            ("USDC", "XLM", "CABC…")
-        );
-        assert_eq!(Tokens::default().symbol_for(""), "…", "an unconfigured token never matches an empty id");
     }
 }
