@@ -30,6 +30,8 @@ jobs:
           key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: cargo-${{ runner.os }}-
       - run: rustup show active-toolchain || rustup toolchain install
+      - name: Migration versions are unique
+        run: bash scripts/check-migration-versions.sh
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked

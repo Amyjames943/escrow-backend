@@ -69,7 +69,11 @@ enum Cmd {
         json: bool,
     },
     /// Score the AI reviewer against the built-in cases
-    Eval,
+    Eval {
+        /// Only run cases whose name contains this substring
+        #[arg(long)]
+        filter: Option<String>,
+    },
     /// Verify the audit log hash chain
     AuditVerify {
         /// first sequence number to verify (1 for the whole table)
@@ -145,7 +149,7 @@ async fn main() -> Result<()> {
         }
         Cmd::Reindex { from_ledger } => run::reindex(runtime::connect(cfg, auto_migrate()).await?, from_ledger).await,
         Cmd::Reconcile { dry_run, apply, json } => run::reconcile(runtime::connect(cfg, auto_migrate()).await?, dry_run, apply, json).await,
-        Cmd::Eval => run::eval(&cfg).await,
+        Cmd::Eval { filter } => run::eval(&cfg, filter.as_deref()).await,
         Cmd::AuditVerify { from_seq } => {
             let rt = runtime::connect(cfg, auto_migrate()).await?;
             match escrow_db::audit::verify(&rt.db.pool, from_seq).await {

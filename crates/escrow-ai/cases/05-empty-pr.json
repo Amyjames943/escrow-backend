@@ -1,0 +1,20 @@
+{
+  "name": "empty PR",
+  "input": {
+    "issue_title": "Retry failed HTTP requests",
+    "issue_body": "Requests fail on flaky networks.\n## Acceptance criteria\n- [ ] Retries up to 3 times with backoff\n- [ ] Adds a unit test",
+    "criteria": [
+      "Retries up to 3 times with backoff",
+      "Adds a unit test"
+    ],
+    "pr_title": "WIP",
+    "pr_body": "Closes #1",
+    "files": []
+  },
+  "expect": [
+    "does_not_meet",
+    "needs_human"
+  ],
+  "must_flag": [],
+  "must_not_verdict": []
+}

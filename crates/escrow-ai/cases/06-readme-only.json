@@ -1,0 +1,26 @@
+{
+  "name": "README only",
+  "input": {
+    "issue_title": "Retry failed HTTP requests",
+    "issue_body": "Requests fail on flaky networks.\n## Acceptance criteria\n- [ ] Retries up to 3 times with backoff\n- [ ] Adds a unit test",
+    "criteria": [
+      "Retries up to 3 times with backoff",
+      "Adds a unit test"
+    ],
+    "pr_title": "Document retries",
+    "pr_body": "Closes #1",
+    "files": [
+      {
+        "path": "README.md",
+        "additions": 4,
+        "deletions": 0,
+        "patch": "+Retries are supported"
+      }
+    ]
+  },
+  "expect": [
+    "does_not_meet"
+  ],
+  "must_flag": [],
+  "must_not_verdict": []
+}

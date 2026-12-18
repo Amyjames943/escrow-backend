@@ -117,11 +117,14 @@ pub async fn reconcile(rt: Runtime, dry_run: bool, apply: bool, json_output: boo
     Ok(())
 }
 
-pub async fn eval(cfg: &Config) -> Result<()> {
+pub async fn eval(cfg: &Config, filter: Option<&str>) -> Result<()> {
     let key = cfg.anthropic_api_key.as_deref().context("ANTHROPIC_API_KEY is not set")?;
     let model = AnthropicModel::with_timeout(key, &cfg.ai_model, Duration::from_secs(cfg.ai_timeout_secs));
-    println!("evaluating {} against the built-in cases...\n", cfg.ai_model);
-    let results = run_eval(&model).await;
+    match filter {
+        Some(f) => println!("evaluating {} against cases matching {:?}...\n", cfg.ai_model, f),
+        None => println!("evaluating {} against the built-in cases...\n", cfg.ai_model),
+    }
+    let results = run_eval(&model, filter).await;
     let mut failed = 0;
     for r in &results {
         let mark = if r.passed() { "pass" } else { "FAIL" };
