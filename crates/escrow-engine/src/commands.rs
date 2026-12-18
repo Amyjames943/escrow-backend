@@ -4,7 +4,7 @@ use crate::{error::EngineError, ports::ReviewScheduler};
 use chrono::{DateTime, Duration, Utc};
 use escrow_core::{
     amounts::display,
-    command::{Command, TokenSymbol, parse_command},
+    command::{Command, DEFAULT_DAYS, TokenSymbol, parse_command},
     security::random_b64url,
 };
 use escrow_db::{Db, audit, bounties, disputes, github, intents, prs};
@@ -45,6 +45,7 @@ pub struct CommandDeps {
 const WRITERS: [&str; 3] = ["admin", "maintain", "write"];
 const HELP: &str = "**SkillEscrow commands**\n\
 - `/bounty <amount> [USDC|XLM] [<days>d]` fund this issue, e.g. `/bounty 50 USDC 14d` (needs write access)\n\
+- `/bounty topup <amount>` raise an open bounty, e.g. `/bounty topup 25` (needs write access)\n\
 - `/bounty review` request an AI review of a PR linked to a bounty (PRs only, needs write access)\n\
 - `/bounty dispute <reason>` flag a problem on a bountied issue\n\
 - `/bounty help`";
@@ -180,6 +181,69 @@ pub async fn handle_issue_comment(d: &CommandDeps, ev: &IssueCommentEvent) -> Re
             .await?;
             intents::set_comment(&d.db.pool, &id, comment_id).await?;
             Ok("intent-created".into())
+        }
+        Command::Topup { amount } => {
+            if ev.issue.pull_request.is_some() {
+                reply("Bounties can only be topped up on issues, not pull requests.".into()).await?;
+                return Ok("rejected:pr".into());
+            }
+            let Some(b) = bounties::find_active_for_issue(&d.db.pool, ev.repository.id, number).await? else {
+                reply("There is no open bounty on this issue to top up.".into()).await?;
+                return Ok("rejected:no-bounty".into());
+            };
+            if b.status != "OPEN" {
+                reply("This bounty is not open, so it cannot be topped up.".into()).await?;
+                return Ok("rejected:not-open".into());
+            }
+            if amount < d.tokens.min || amount > d.tokens.max {
+                reply(format!("Amount must be between {} and {}.", display(d.tokens.min, 0), display(d.tokens.max, 0))).await?;
+                return Ok("rejected:amount".into());
+            }
+            if !WRITERS.contains(&d.gh.get_permission(inst, repo, login).await?.as_str()) {
+                reply(format!("@{login} only collaborators with write access can top up a bounty.")).await?;
+                return Ok("denied".into());
+            }
+            let current: i128 = b.amount.parse().unwrap_or(0);
+            let new_total = current.saturating_add(amount);
+            if new_total > d.tokens.max {
+                reply(format!(
+                    "A {} top-up would take the bounty to {}, above the maximum of {}.",
+                    display(amount, 2),
+                    display(new_total, 2),
+                    display(d.tokens.max, 2)
+                ))
+                .await?;
+                return Ok("rejected:amount".into());
+            }
+            let remaining = d.tokens.max - new_total;
+
+            let id = random_b64url::<24>();
+            let expires_at = (d.now)() + Duration::hours(24);
+            intents::create(
+                &d.db.pool,
+                &intents::NewIntent {
+                    id: &id,
+                    repo_id: ev.repository.id,
+                    issue_number: number,
+                    requested_by: ev.comment.user.id,
+                    token: &b.token,
+                    amount,
+                    duration_days: DEFAULT_DAYS as i32,
+                    comment_id: 0,
+                    expires_at,
+                },
+            )
+            .await?;
+            let link = format!("{}/fund/{id}", d.web_url);
+            let comment_id = reply(format!(
+                "**Top-up requested: {}**. New total if funded: {}. You can still add up to {}.\n\n@{login}, [fund this top-up]({link}) (link valid 24 h).",
+                display(amount, 2),
+                display(new_total, 2),
+                display(remaining, 2)
+            ))
+            .await?;
+            intents::set_comment(&d.db.pool, &id, comment_id).await?;
+            Ok("topup-intent-created".into())
         }
     }
 }

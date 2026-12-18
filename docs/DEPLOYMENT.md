@@ -57,6 +57,21 @@ RELAYER_SECRET=…                                                # testnet only
 ```
 `DATABASE_URL` is set by compose for the `app` service; you don't need it in `.env`.
 
+### Vault-backed relayer signatures
+
+On mainnet (or whenever you prefer the key to stay in HashiCorp Vault), set `RELAYER_SIGNER=vault` and:
+
+```bash
+VAULT_ADDR=https://vault.internal:8200
+VAULT_TRANSIT_KEY=relayer
+VAULT_TOKEN=s.…            # or AppRole instead:
+VAULT_ROLE_ID=…
+VAULT_SECRET_ID=…
+TX_INCLUSION_FEE_CAP=10000 # stroops; cap on the inclusion fee bid
+```
+
+The Vault token is renewed automatically before it expires via `auth/token/renew-self`. A failed renewal is logged as an alert (`vault token renewal failed`); fix the token or AppRole credentials and restart the worker if signatures start failing. When `VAULT_ROLE_ID`/`VAULT_SECRET_ID` are set, the signer can also mint a fresh token with `auth/approle/login`.
+
 **5. Start it.**
 ```bash
 docker compose up -d --build
