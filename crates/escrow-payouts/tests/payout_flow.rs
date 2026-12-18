@@ -7,7 +7,7 @@ use escrow_core::{BountyStatus, PayoutStatus};
 use escrow_db::{Db, MIGRATOR, bounties, github, payouts, users};
 use escrow_payouts::{
     Advance, MAX_ATTEMPTS, MergeOutcome, Notifier, PayoutDeps, PayoutError, RelayResult, RetryTable, advance, on_merge, on_wallet_linked,
-    relay_release, relayer_pass,
+    relay_release, relayer_pass, sweep_pending_wallets,
 };
 use sqlx::PgPool;
 use std::{
@@ -22,11 +22,14 @@ const WINNER: &str = "GWINNER";
 // ---- fakes ----
 
 #[derive(Default)]
-struct FakeChain(Mutex<HashMap<u64, ChainBounty>>);
+struct FakeChain {
+    bounties: Mutex<HashMap<u64, ChainBounty>>,
+    fail_get: Mutex<VecDeque<ChainError>>,
+}
 
 impl FakeChain {
     fn put(&self, id: u64, status: BountyStatus, relayer_allowed: bool, winner: Option<&str>) {
-        self.0.lock().unwrap().insert(
+        self.bounties.lock().unwrap().insert(
             id,
             ChainBounty {
                 id,
@@ -49,7 +52,10 @@ impl FakeChain {
 #[async_trait]
 impl ChainReader for FakeChain {
     async fn get_bounty(&self, id: u64) -> Result<ChainBounty, ChainError> {
-        self.0.lock().unwrap().get(&id).cloned().ok_or_else(|| ChainError::Simulation("Error(Contract, #10)".into()))
+        if let Some(err) = self.fail_get.lock().unwrap().pop_front() {
+            return Err(err);
+        }
+        self.bounties.lock().unwrap().get(&id).cloned().ok_or_else(|| ChainError::Simulation("Error(Contract, #10)".into()))
     }
     async fn get_config(&self) -> Result<ContractConfig, ChainError> {
         Err(ChainError::Invalid("unused".into()))
@@ -204,6 +210,50 @@ async fn a_merge_without_a_wallet_waits_and_asks_for_one_then_continues_when_lin
     assert_eq!(status(&pool).await, "QUEUED");
     assert_eq!(on_wallet_linked(&e.d, 900).await.unwrap(), 0, "nothing left waiting");
     assert_eq!(on_wallet_linked(&e.d, 12345).await.unwrap(), 0);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn on_wallet_linked_advances_independently_and_sweep_recovers_failed(pool: PgPool) {
+    let e = env(pool.clone()).await;
+    bounties::insert(
+        &pool,
+        &bounties::NewBounty {
+            id: 5,
+            repo_id: 10,
+            issue_number: 4,
+            issue_url: "u2",
+            maintainer: MAINTAINER,
+            maintainer_github_id: Some(500),
+            token: "CTOKEN",
+            amount: 100,
+            fee_bps: 300,
+            deadline: Utc::now() + Duration::days(7),
+            relayer_allowed: true,
+            fund_tx: "f2",
+            created_at: Utc::now(),
+            last_event_id: "e2",
+        },
+    )
+    .await
+    .unwrap();
+    e.chain.put(5, BountyStatus::Open, true, None);
+
+    contributor(&pool, 900, None).await;
+    on_merge(&e.d, 4, 7, 900).await.unwrap();
+    on_merge(&e.d, 5, 8, 900).await.unwrap();
+
+    let u = users::by_github_id(&pool, 900).await.unwrap().unwrap();
+    users::set_wallet(&pool, &u.id, WINNER, Utc::now()).await.unwrap();
+
+    // Fail the first get_bounty call; the second payout must still advance.
+    e.chain.fail_get.lock().unwrap().push_back(ChainError::Http("transient rpc error".into()));
+    assert_eq!(on_wallet_linked(&e.d, 900).await.unwrap(), 1);
+    assert_eq!(payouts::for_bounty(&pool, 4).await.unwrap().unwrap().status, "PENDING_WALLET");
+    assert_eq!(payouts::for_bounty(&pool, 5).await.unwrap().unwrap().status, "QUEUED");
+
+    // A periodic sweep picks up the payout that previously failed.
+    assert_eq!(sweep_pending_wallets(&e.d).await.unwrap(), 1);
+    assert_eq!(payouts::for_bounty(&pool, 4).await.unwrap().unwrap().status, "QUEUED");
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]

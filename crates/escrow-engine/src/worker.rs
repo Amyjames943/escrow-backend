@@ -232,6 +232,7 @@ pub async fn run_periodic(w: Arc<WorkerDeps>, stop: CancellationToken) {
     let mut housekeeping = tokio::time::interval(Duration::from_secs(6 * 3600));
     let mut solvency = tokio::time::interval(Duration::from_secs(3600));
     let mut rpc_metrics = tokio::time::interval(RPC_METRICS_EVERY);
+    let mut pending_wallets = tokio::time::interval(Duration::from_secs(5 * 60));
     // where the merge recovery walk continues: each pass checks the next batch, wrapping around at the end
     let mut merges_after: Option<i64> = None;
     loop {
@@ -302,6 +303,13 @@ pub async fn run_periodic(w: Arc<WorkerDeps>, stop: CancellationToken) {
                     Ok(count) if count > 0 => tracing::info!(checks = count, "solvency checks completed"),
                     Ok(_) => {}
                     Err(e) => tracing::warn!(error = %e, "solvency check skipped"),
+                }
+            }
+            _ = pending_wallets.tick() => {
+                match escrow_payouts::sweep_pending_wallets(&w.dispatch.pulls.payouts).await {
+                    Ok(n) if n > 0 => tracing::info!(advanced = n, "swept pending-wallet payouts"),
+                    Ok(_) => {}
+                    Err(e) => tracing::warn!(error = %e, "pending-wallet payout sweep skipped"),
                 }
             }
         }

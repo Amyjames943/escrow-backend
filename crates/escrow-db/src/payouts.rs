@@ -254,6 +254,19 @@ pub async fn pending_for_winner<'e>(ex: impl PgExecutor<'e>, github_id: i64) -> 
     .await
 }
 
+/// Payouts still in `PENDING_WALLET` whose winner already has a wallet linked.
+pub async fn pending_with_wallet<'e>(ex: impl PgExecutor<'e>, limit: i64) -> Result<Vec<Payout>, sqlx::Error> {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLS} FROM payouts
+         WHERE status = 'PENDING_WALLET'
+           AND EXISTS (SELECT 1 FROM users u WHERE u.github_id = payouts.winner_github_id AND u.wallet IS NOT NULL)
+         ORDER BY created_at LIMIT $1"
+    )))
+    .bind(limit)
+    .fetch_all(ex)
+    .await
+}
+
 pub async fn count_by_status<'e>(ex: impl PgExecutor<'e>, statuses: &[PayoutStatus]) -> Result<i64, sqlx::Error> {
     let s: Vec<&str> = statuses.iter().map(|s| s.as_str()).collect();
     sqlx::query_scalar("SELECT count(*) FROM payouts WHERE status = ANY($1)").bind(s).fetch_one(ex).await

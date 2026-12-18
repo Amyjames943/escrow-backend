@@ -145,13 +145,41 @@ pub async fn advance(d: &PayoutDeps, bounty_id: i64) -> Result<Advance, PayoutEr
     Ok(Advance::Queued)
 }
 
-/// A wallet was linked: continue every payout that was waiting for it. Returns how many were waiting.
+async fn advance_independently(d: &PayoutDeps, pending: &[escrow_db::Payout]) -> usize {
+    let mut advanced = 0;
+    let mut errors: Vec<(i64, PayoutError)> = Vec::new();
+    for p in pending {
+        match advance(d, p.bounty_id).await {
+            Ok(_) => advanced += 1,
+            Err(e) => {
+                tracing::warn!(bounty = p.bounty_id, payout = %p.id, error = %e, "could not advance pending payout");
+                errors.push((p.bounty_id, e));
+            }
+        }
+    }
+    if !errors.is_empty() {
+        tracing::error!(
+            failed = errors.len(),
+            total = pending.len(),
+            bounties = ?errors.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            "some pending-wallet payouts failed to advance and will be retried on the next sweep"
+        );
+    }
+    advanced
+}
+
+/// A wallet was linked: continue every payout that was waiting for it.
+/// Advances each payout independently and returns how many succeeded.
 pub async fn on_wallet_linked(d: &PayoutDeps, github_id: i64) -> Result<usize, PayoutError> {
     let pending = payouts::pending_for_winner(&d.db.pool, github_id).await?;
-    for p in &pending {
-        advance(d, p.bounty_id).await?;
-    }
-    Ok(pending.len())
+    Ok(advance_independently(d, &pending).await)
+}
+
+/// Periodic sweep: advances `PENDING_WALLET` payouts whose winner already has a wallet linked
+/// (for example after a transient chain error prevented `on_wallet_linked` from advancing them).
+pub async fn sweep_pending_wallets(d: &PayoutDeps) -> Result<usize, PayoutError> {
+    let pending = payouts::pending_with_wallet(&d.db.pool, 100).await?;
+    Ok(advance_independently(d, &pending).await)
 }
 
 /// One relayer attempt for a bounty. `Err(Transient)` asks the caller to back off and retry;
