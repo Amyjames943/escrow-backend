@@ -9,6 +9,7 @@ use crate::{
 use escrow_core::criteria::parse_criteria;
 use escrow_db::{Db, audit, bounties, github};
 use escrow_github::payloads::{InstallationEvent, IssueCommentEvent, IssuesEvent, PullRequestEvent, RepositoryEvent};
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;
 
 #[derive(Clone)]
@@ -39,8 +40,8 @@ pub fn is_handled_webhook_event(event: &str) -> bool {
     HANDLED_WEBHOOK_EVENTS.contains(&event)
 }
 
-fn parse<T: serde::de::DeserializeOwned>(payload: &Value, what: &str) -> Result<T, EngineError> {
-    serde_json::from_value(payload.clone()).map_err(|e| EngineError::Payload(format!("{what}: {e}")))
+fn parse<T: DeserializeOwned>(payload: &Value, what: &str) -> Result<T, EngineError> {
+    T::deserialize(payload).map_err(|e| EngineError::Payload(format!("{what}: {e}")))
 }
 
 pub async fn dispatch_webhook(d: &DispatchDeps, event: &str, payload: &Value) -> Result<String, EngineError> {
