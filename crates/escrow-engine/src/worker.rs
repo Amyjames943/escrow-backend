@@ -15,7 +15,14 @@ use crate::{
 use chrono::{Duration as ChronoDuration, Utc};
 use escrow_chain::{ChainReader, ReleaseSigner};
 use escrow_db::{Db, Job, jobs, sessions, webhooks};
-use std::{sync::Arc, time::Duration};
+use std::{
+    fmt::Display,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
+    time::Duration,
+};
 use tokio_util::sync::CancellationToken;
 
 const LEASE_SECS: i64 = 180;
@@ -32,6 +39,86 @@ pub struct WorkerDeps {
     pub github_configured: bool,
     pub min_relayer_xlm: f64,
     pub grace: ChronoDuration,
+    /// Rows each housekeeping step has removed, and how often it failed. Shared with the `/metrics` endpoint.
+    pub housekeeping: Arc<HousekeepingStats>,
+}
+
+/// One cleanup step of the six-hourly housekeeping run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HousekeepingStep {
+    /// Login sessions past their expiry.
+    Sessions,
+    /// Wallet-link challenges past their expiry (kept a day longer).
+    Challenges,
+    /// Finished jobs older than a week.
+    JobsDone,
+    /// Running jobs whose lease expired with no attempts left, parked as dead.
+    JobsReaped,
+    /// Rate-limit windows older than a day.
+    RateLimits,
+}
+
+impl HousekeepingStep {
+    pub const ALL: [HousekeepingStep; 5] = [Self::Sessions, Self::Challenges, Self::JobsDone, Self::JobsReaped, Self::RateLimits];
+
+    /// The name used in logs and as the `step` label on the metrics.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Sessions => "sessions",
+            Self::Challenges => "challenges",
+            Self::JobsDone => "jobs_done",
+            Self::JobsReaped => "jobs_reaped",
+            Self::RateLimits => "rate_limits",
+        }
+    }
+
+    fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// Counters for the housekeeping run, one pair per [`HousekeepingStep`]: rows removed and failed runs.
+#[derive(Default)]
+pub struct HousekeepingStats {
+    purged: [AtomicU64; 5],
+    failed: [AtomicU64; 5],
+}
+
+impl HousekeepingStats {
+    /// Rows this step has removed since the process started.
+    pub fn purged(&self, step: HousekeepingStep) -> u64 {
+        self.purged[step.index()].load(Relaxed)
+    }
+
+    /// Times this step has failed since the process started.
+    pub fn failed(&self, step: HousekeepingStep) -> u64 {
+        self.failed[step.index()].load(Relaxed)
+    }
+
+    /// Counts and logs the result of one step: rows removed at info level, a failure at warn level with the step name.
+    pub fn record<E: Display>(&self, step: HousekeepingStep, result: Result<u64, E>) {
+        match result {
+            Ok(rows) => {
+                self.purged[step.index()].fetch_add(rows, Relaxed);
+                tracing::info!(step = step.name(), rows, "housekeeping step finished");
+            }
+            Err(e) => {
+                self.failed[step.index()].fetch_add(1, Relaxed);
+                tracing::warn!(step = step.name(), error = %e, "housekeeping step failed");
+            }
+        }
+    }
+}
+
+/// Runs every housekeeping step once. A failing step is logged and counted, and the others still run.
+pub async fn run_housekeeping(pool: &sqlx::PgPool, stats: &HousekeepingStats, now: chrono::DateTime<Utc>) {
+    use HousekeepingStep::*;
+    stats.record(Sessions, sessions::purge_expired(pool, now).await);
+    stats.record(Challenges, sessions::purge_challenges(pool, now - ChronoDuration::days(1)).await);
+    stats.record(JobsDone, jobs::purge_done(pool, now - ChronoDuration::days(7)).await);
+    stats.record(JobsReaped, jobs::reap_exhausted(pool).await);
+    // rate-limit windows older than a day are never read again (the shared limiter counts per window)
+    stats.record(RateLimits, escrow_db::rate_limits::prune(pool, 86_400).await);
 }
 
 /// Seconds to wait before retrying a job that has failed `attempts` times: 4, 8, 16, ... capped at 15 minutes.
@@ -172,13 +259,7 @@ pub async fn run_periodic(w: Arc<WorkerDeps>, stop: CancellationToken) {
                 }
             }
             _ = housekeeping.tick() => {
-                let now = Utc::now();
-                let _ = sessions::purge_expired(&w.db.pool, now).await;
-                let _ = sessions::purge_challenges(&w.db.pool, now - ChronoDuration::days(1)).await;
-                let _ = jobs::purge_done(&w.db.pool, now - ChronoDuration::days(7)).await;
-                let _ = jobs::reap_exhausted(&w.db.pool).await;
-                // rate-limit windows older than a day are never read again (the shared limiter counts per window)
-                let _ = escrow_db::rate_limits::prune(&w.db.pool, 86_400).await;
+                run_housekeeping(&w.db.pool, &w.housekeeping, Utc::now()).await;
             }
         }
     }
@@ -196,5 +277,38 @@ mod tests {
         assert_eq!(retry_backoff_secs(20), 900);
         assert_eq!(retry_backoff_secs(0), 4);
         assert_eq!(retry_backoff_secs(-3), 4);
+    }
+
+    #[test]
+    fn housekeeping_counts_rows_removed_per_step() {
+        let stats = HousekeepingStats::default();
+        stats.record(HousekeepingStep::Sessions, Ok::<u64, String>(3));
+        stats.record(HousekeepingStep::Sessions, Ok::<u64, String>(2));
+        stats.record(HousekeepingStep::JobsDone, Ok::<u64, String>(7));
+        assert_eq!(stats.purged(HousekeepingStep::Sessions), 5);
+        assert_eq!(stats.purged(HousekeepingStep::JobsDone), 7);
+        assert_eq!(stats.purged(HousekeepingStep::Challenges), 0);
+    }
+
+    #[test]
+    fn housekeeping_counts_a_failure_against_its_own_step_and_adds_no_rows() {
+        let stats = HousekeepingStats::default();
+        stats.record(HousekeepingStep::RateLimits, Err::<u64, _>("connection reset"));
+        assert_eq!(stats.failed(HousekeepingStep::RateLimits), 1);
+        assert_eq!(stats.purged(HousekeepingStep::RateLimits), 0);
+        for step in HousekeepingStep::ALL.into_iter().filter(|s| *s != HousekeepingStep::RateLimits) {
+            assert_eq!(stats.failed(step), 0, "{}", step.name());
+        }
+    }
+
+    #[test]
+    fn housekeeping_step_names_are_unique_and_match_their_slot() {
+        let mut names: Vec<_> = HousekeepingStep::ALL.iter().map(|s| s.name()).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), HousekeepingStep::ALL.len());
+        for (i, step) in HousekeepingStep::ALL.into_iter().enumerate() {
+            assert_eq!(step.index(), i);
+        }
     }
 }

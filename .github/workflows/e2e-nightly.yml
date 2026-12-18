@@ -12,6 +12,9 @@
 #   E2E_GITHUB_CLIENT_SECRET     sandbox GitHub App OAuth client secret
 #
 # Repository variable: E2E_ENABLED=true turns the job on. It stays off until `escrowd e2e` is merged.
+#
+# When the run fails it opens one tracking issue (label `e2e-nightly-failure`), or comments on the open one, with the
+# tail of the log. The next green run comments and closes it. The log tail is scrubbed of secret-shaped strings first.
 name: e2e-nightly
 
 on:
@@ -21,6 +24,7 @@ on:
 
 permissions:
   contents: read
+  issues: write   # to open, update and close the tracking issue below
 
 jobs:
   e2e:
@@ -49,4 +53,52 @@ jobs:
           restore-keys: cargo-${{ runner.os }}-
       - run: rustup show active-toolchain || rustup toolchain install
       - name: Merge-to-payout on testnet
-        run: cargo run --locked -p escrowd -- e2e
+        run: |
+          set -o pipefail
+          cargo run --locked -p escrowd -- e2e 2>&1 | tee e2e.log
+
+      - name: Open or update the tracking issue
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          SHA: ${{ github.sha }}
+        run: |
+          label=e2e-nightly-failure
+          gh label create "$label" --repo "$REPO" --color B60205 --description "The nightly testnet e2e run failed" 2>/dev/null || true
+          # Last 60 lines, with anything shaped like a Stellar secret key or a PEM block removed
+          tail -n 60 e2e.log 2>/dev/null \
+            | sed -E 's/S[A-Z2-7]{55}/[redacted]/g; s/-----BEGIN [A-Z ]*PRIVATE KEY-----.*/[redacted]/' > tail.txt || true
+          {
+            echo "The nightly testnet e2e run failed."
+            echo
+            echo "- Run: $RUN_URL"
+            echo "- Commit: $SHA"
+            echo
+            echo '<details><summary>Last lines of the log</summary>'
+            echo
+            echo '```'
+            cat tail.txt 2>/dev/null || echo "(no log was captured)"
+            echo '```'
+            echo
+            echo '</details>'
+          } > body.md
+          number=$(gh issue list --repo "$REPO" --label "$label" --state open --json number --jq '.[0].number // empty')
+          if [ -n "$number" ]; then
+            gh issue comment "$number" --repo "$REPO" --body-file body.md
+          else
+            gh issue create --repo "$REPO" --label "$label" --title "Nightly e2e run is failing" --body-file body.md
+          fi
+
+      - name: Close the tracking issue after a green run
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          number=$(gh issue list --repo "$REPO" --label e2e-nightly-failure --state open --json number --jq '.[0].number // empty')
+          if [ -n "$number" ]; then
+            gh issue close "$number" --repo "$REPO" --comment "The nightly e2e run passed again: $RUN_URL"
+          fi

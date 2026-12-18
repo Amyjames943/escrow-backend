@@ -34,6 +34,34 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
 
+  doc:
+    runs-on: ubuntu-latest
+    env:
+      # a broken intra-doc link, an unclosed code block or a bare URL fails the build
+      RUSTDOCFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-doc-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-doc-${{ runner.os }}-
+      - run: rustup show active-toolchain || rustup toolchain install
+      - run: cargo doc --workspace --no-deps --locked
+
+  machete:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - run: rustup show active-toolchain || rustup toolchain install
+      # Fails when a crate lists a dependency its code never uses. A false positive (a dependency used only by a macro
+      # or a build script) is listed under [package.metadata.cargo-machete] ignored = ["name"] in that crate's Cargo.toml.
+      - run: cargo install cargo-machete --locked --version 0.10.1
+      - run: cargo machete
+
   typescript:
     runs-on: ubuntu-latest
     steps:

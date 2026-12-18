@@ -18,7 +18,7 @@ use escrow_engine::{
     ports::{ReviewFailure, ReviewRunner, ReviewScheduler},
     pulls::PullDeps,
     sync::{GithubNotifier, SyncDeps, Tokens},
-    worker::WorkerDeps,
+    worker::{HousekeepingStats, WorkerDeps},
 };
 use escrow_github::{
     GithubApi, GithubClient, GithubClientConfig, GithubError, InstallationInfo, Issue, OAuthClient, Pull, PullFile, RepoInfo,
@@ -90,6 +90,8 @@ pub struct Runtime {
     pub github_configured: bool,
     pub relayer: Option<Arc<Relayer>>,
     pub ai_enabled: bool,
+    /// Housekeeping counters, written by the worker and read by `/metrics`.
+    pub housekeeping: Arc<HousekeepingStats>,
 }
 
 pub async fn connect(cfg: Config, migrate: bool) -> Result<Runtime> {
@@ -113,7 +115,7 @@ pub async fn connect(cfg: Config, migrate: bool) -> Result<Runtime> {
         None => None,
     };
     let ai_enabled = github_configured && cfg.anthropic_api_key.is_some();
-    Ok(Runtime { cfg, db, chain, gh, github_configured, relayer, ai_enabled })
+    Ok(Runtime { cfg, db, chain, gh, github_configured, relayer, ai_enabled, housekeeping: Arc::default() })
 }
 
 impl Runtime {
@@ -207,6 +209,7 @@ impl Runtime {
             github_configured: self.github_configured,
             min_relayer_xlm: self.cfg.relayer_min_xlm_alert,
             grace: Chrono::hours(72),
+            housekeeping: self.housekeeping.clone(),
         })
     }
 
@@ -238,7 +241,7 @@ impl Runtime {
             login,
             payouts: self.payout_deps(),
             limiter: Arc::new(RateLimiter::new(Duration::from_secs(60))),
-            metrics: Arc::new(Metrics::default()),
+            metrics: Arc::new(Metrics { housekeeping: self.housekeeping.clone(), ..Metrics::default() }),
             now: Utc::now,
         }
     }

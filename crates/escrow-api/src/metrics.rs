@@ -1,9 +1,13 @@
 //! Prometheus text metrics: in-process counters for what this API handled, plus gauges read from the database.
 
 use escrow_db::Db;
+use escrow_engine::worker::{HousekeepingStats, HousekeepingStep};
 use std::{
     fmt::Write,
-    sync::atomic::{AtomicU64, Ordering::Relaxed},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
 };
 
 #[derive(Default)]
@@ -16,6 +20,8 @@ pub struct Metrics {
     pub webhooks_rejected: AtomicU64,
     pub logins: AtomicU64,
     pub wallets_linked: AtomicU64,
+    /// Shared with the worker, which does the housekeeping. A default value counts nothing.
+    pub housekeeping: Arc<HousekeepingStats>,
 }
 
 impl Metrics {
@@ -36,6 +42,18 @@ impl Metrics {
         counter("skillescrow_webhooks_rejected_total", "Webhooks with a bad signature or body", self.webhooks_rejected.load(Relaxed));
         counter("skillescrow_logins_total", "Completed GitHub sign-ins", self.logins.load(Relaxed));
         counter("skillescrow_wallets_linked_total", "Wallets linked", self.wallets_linked.load(Relaxed));
+
+        type Read = fn(&HousekeepingStats, HousekeepingStep) -> u64;
+        let housekeeping: [(&str, &str, Read); 2] = [
+            ("skillescrow_housekeeping_purged_total", "Rows removed by housekeeping, by step", HousekeepingStats::purged),
+            ("skillescrow_housekeeping_failures_total", "Housekeeping steps that failed, by step", HousekeepingStats::failed),
+        ];
+        for (name, help, read) in housekeeping {
+            let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} counter");
+            for step in HousekeepingStep::ALL {
+                let _ = writeln!(out, "{name}{{step=\"{}\"}} {}", step.name(), read(&self.housekeeping, step));
+            }
+        }
 
         let mut gauge = |name: &str, help: &str, rows: Vec<(String, i64)>| {
             let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} gauge");
