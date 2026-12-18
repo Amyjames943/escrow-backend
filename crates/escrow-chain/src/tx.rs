@@ -29,6 +29,19 @@ pub fn invoke_tx(
     args: Vec<ScVal>,
     max_time: u64,
 ) -> Result<Transaction, ChainError> {
+    invoke_tx_with_fee(source, seq, contract, function, args, max_time, BASE_FEE)
+}
+
+/// Like [`invoke_tx`], but the inclusion fee is chosen by the caller (e.g. from `getFeeStats`).
+pub fn invoke_tx_with_fee(
+    source: [u8; 32],
+    seq: i64,
+    contract: [u8; 32],
+    function: &str,
+    args: Vec<ScVal>,
+    max_time: u64,
+    inclusion_fee: u32,
+) -> Result<Transaction, ChainError> {
     let invoke = InvokeContractArgs {
         contract_address: stellar_xdr::ScAddress::Contract(stellar_xdr::ContractId(stellar_xdr::Hash(contract))),
         function_name: ScSymbol::try_from(function).map_err(|_| ChainError::Invalid(format!("bad function name {function}")))?,
@@ -43,7 +56,7 @@ pub fn invoke_tx(
     };
     Ok(Transaction {
         source_account: MuxedAccount::Ed25519(Uint256(source)),
-        fee: BASE_FEE,
+        fee: inclusion_fee,
         seq_num: SequenceNumber(seq),
         cond: Preconditions::Time(TimeBounds { min_time: TimePoint(0), max_time: TimePoint(max_time) }),
         memo: Memo::None,
@@ -61,12 +74,24 @@ pub fn restore_tx(
     min_resource_fee: i64,
     max_time: u64,
 ) -> Result<Transaction, ChainError> {
+    restore_tx_with_fee(source, seq, data, min_resource_fee, max_time, BASE_FEE)
+}
+
+/// Like [`restore_tx`], with an explicit inclusion fee.
+pub fn restore_tx_with_fee(
+    source: [u8; 32],
+    seq: i64,
+    data: stellar_xdr::SorobanTransactionData,
+    min_resource_fee: i64,
+    max_time: u64,
+    inclusion_fee: u32,
+) -> Result<Transaction, ChainError> {
     let op = Operation {
         source_account: None,
         body: OperationBody::RestoreFootprint(stellar_xdr::RestoreFootprintOp { ext: stellar_xdr::ExtensionPoint::V0 }),
     };
     let resource = min_resource_fee.max(0);
-    let bid = i64::from(BASE_FEE).saturating_add(resource).saturating_add(resource / 5);
+    let bid = i64::from(inclusion_fee).saturating_add(resource).saturating_add(resource / 5);
     Ok(Transaction {
         source_account: MuxedAccount::Ed25519(Uint256(source)),
         fee: u32::try_from(bid).unwrap_or(u32::MAX),
@@ -92,10 +117,15 @@ pub fn from_b64(s: &str) -> Result<TransactionEnvelope, ChainError> {
 
 /// Applies a successful simulation: the Soroban resource data, the resource fee and the auth entries.
 /// The fee bid carries a 20% margin on the resource fee; unused fee is refunded by the network.
-pub fn assemble(mut tx: Transaction, sim: &SimulationOk) -> Result<Transaction, ChainError> {
+pub fn assemble(tx: Transaction, sim: &SimulationOk) -> Result<Transaction, ChainError> {
+    assemble_with_fee(tx, sim, BASE_FEE)
+}
+
+/// Like [`assemble`], with an explicit inclusion fee instead of [`BASE_FEE`].
+pub fn assemble_with_fee(mut tx: Transaction, sim: &SimulationOk, inclusion_fee: u32) -> Result<Transaction, ChainError> {
     tx.ext = TransactionExt::V1(sim.transaction_data.clone());
     let resource = sim.min_resource_fee.max(0);
-    let bid = i64::from(BASE_FEE).saturating_add(resource).saturating_add(resource / 5);
+    let bid = i64::from(inclusion_fee).saturating_add(resource).saturating_add(resource / 5);
     tx.fee = u32::try_from(bid).unwrap_or(u32::MAX);
     let mut ops: Vec<Operation> = tx.operations.to_vec();
     if let Some(Operation { body: OperationBody::InvokeHostFunction(op), .. }) = ops.first_mut() {

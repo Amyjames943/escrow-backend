@@ -196,6 +196,42 @@ pub fn describe_tx_error(error_result_b64: Option<&str>) -> String {
         .map_or_else(|| "rejected".into(), |r| r.result.name().to_string())
 }
 
+/// `getFeeStats` percentiles of the inclusion fees the network has recently accepted (stroops).
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FeeStatsWire {
+    #[serde(default)]
+    pub last_ledger_base_fee: u32,
+    #[serde(default)]
+    pub p50_accepted_fee: u32,
+    #[serde(default)]
+    pub p70_accepted_fee: u32,
+    #[serde(default)]
+    pub p80_accepted_fee: u32,
+    #[serde(default)]
+    pub p90_accepted_fee: u32,
+    #[serde(default)]
+    pub p95_accepted_fee: u32,
+    #[serde(default)]
+    pub p99_accepted_fee: u32,
+    #[serde(default)]
+    pub max_accepted_fee: u32,
+}
+
+impl FeeStatsWire {
+    /// The inclusion fee to bid: a recent percentile, never above `cap`, never below `floor`.
+    pub fn inclusion_fee(&self, cap: u32, floor: u32) -> u32 {
+        self.p70_accepted_fee.clamp(floor, cap)
+    }
+}
+
+impl RpcClient {
+    /// Reads `getFeeStats` so callers can bid an inclusion fee the network is actually accepting.
+    pub async fn get_fee_stats(&self) -> Result<FeeStatsWire, ChainError> {
+        self.call("getFeeStats", json!({})).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -264,5 +300,21 @@ mod tests {
             ext: stellar_xdr::TransactionResultExt::V0,
         };
         assert_eq!(describe_tx_error(Some(&b64(&r))), "TxBadSeq");
+    }
+
+    #[test]
+    fn a_fake_fee_response_decodes_and_picks_a_capped_percentile() {
+        let w: FeeStatsWire = serde_json::from_value(json!({
+            "lastLedgerBaseFee": 100,
+            "p50AcceptedFee": 120,
+            "p70AcceptedFee": 250,
+            "p90AcceptedFee": 900,
+            "p99AcceptedFee": 5000,
+            "maxAcceptedFee": 20000
+        }))
+        .unwrap();
+        assert_eq!(w.inclusion_fee(10_000, 100), 250);
+        assert_eq!(w.inclusion_fee(200, 100), 200, "cap wins over the percentile");
+        assert_eq!(w.inclusion_fee(10_000, 300), 300, "floor wins over a low percentile");
     }
 }
