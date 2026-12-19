@@ -100,10 +100,12 @@ POST /admin/disputes/{id}/resolve/build        { arbiterAddress, winner?, winner
 POST /admin/disputes/{id}/reject               { note }
 GET  /admin/payouts?status=FAILED
 POST /admin/payouts/{id}/retry                 only FAILED payouts with no submitted transaction
+GET  /admin/jobs?status=dead                   inspect dead (or queued/running/done) background jobs
+POST /admin/jobs/{id}/requeue                  reset a dead job to queued with fresh attempts (audit-logged)
 GET  /admin/status
 ```
 
-`winnerBps` is the winner's share in basis points (0–10000); a winner is required when it is above 0, and at 0 the whole amount returns to the maintainer. A payout that has a transaction hash cannot be retried (`409 has_tx_hash`): verify it on chain instead, so a retry can never pay twice. Every admin build is written to the audit log.
+`winnerBps` is the winner's share in basis points (0–10000); a winner is required when it is above 0, and at 0 the whole amount returns to the maintainer. A payout that has a transaction hash cannot be retried (`409 has_tx_hash`): verify it on chain instead, so a retry can never pay twice. `GET /admin/jobs` defaults to `status=dead` and returns `{ items, nextCursor }` with each job's `kind`, concise `payloadSummary`, `lastError`, and attempt counts; `POST /admin/jobs/{id}/requeue` requires CSRF and resets a dead job back to `queued` with `attempts = 0` (`409 wrong_state` if not dead, `409 already_queued` if a queued job already shares its `dedupeKey`). Every admin build and requeue is written to the audit log.
 
 ## GitHub webhooks
 

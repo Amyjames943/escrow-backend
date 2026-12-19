@@ -125,6 +125,8 @@ pub fn router(state: AppState) -> Router {
         .route("/admin/payouts", get(admin::list_payouts))
         .route("/admin/payouts/{id}/retry", post(admin::retry_payout))
         .route("/admin/payouts/{id}/reconcile", post(admin::reconcile_payout))
+        .route("/admin/jobs", get(admin::list_jobs))
+        .route("/admin/jobs/{id}/requeue", post(admin::requeue_job))
         .route("/admin/status", get(admin::status))
         .route("/admin/audit", get(admin::list_audit))
         .route("/admin/audit/verify", get(admin::verify_audit))

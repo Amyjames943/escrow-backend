@@ -136,7 +136,7 @@ async fn local_checks_run_before_the_github_permission_call(pool: PgPool) {
 async fn a_token_the_deployment_has_not_configured_is_refused(pool: PgPool) {
     let w = world(pool.clone()).await;
     let mut d = w.dispatch(None);
-    d.commands.tokens.usdc = None;
+    d.commands.tokens = escrow_core::TokenRegistry::new(None::<String>, Some(common::TOKEN_XLM));
     assert_eq!(dispatch_webhook(&d, "issue_comment", &say("/bounty 50 USDC", "alice")).await.unwrap(), "rejected:token");
     assert!(w.gh.bodies()[0].contains("USDC bounties are not enabled"));
 }
@@ -233,7 +233,7 @@ async fn status_explains_each_state_of_a_funded_bounty(pool: PgPool) {
 
     let (label, body) = status(&w, "open").await;
     assert_eq!(label, "status:open");
-    assert!(body.contains("open bounty of **5.00 CTOKEN**") && body.contains("Open a pull request") && body.contains(details), "{body}");
+    assert!(body.contains("open bounty of **5.00 CTOK…**") && body.contains("Open a pull request") && body.contains(details), "{body}");
 
     let (label, body) = status(&w, "closed").await;
     assert_eq!(label, "status:open-issue-closed");

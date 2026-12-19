@@ -15,7 +15,7 @@ use escrow_engine::{
         CardOutcome, GithubCommenter, GithubNotifier, IssueCommenter, announce_payout, dispute_comment_body, post_dispute_comment,
         refresh_bounty_card, send_refund_reminders, sync_installations,
     },
-    worker::{WorkerDeps, handle_job, run_alerts_tick, run_queue},
+    worker::{WorkerDeps, handle_job, run_alerts_tick, run_queue, run_queue_with_lease},
 };
 use escrow_github::{GithubError, InstallationInfo, RepoInfo};
 use escrow_payouts::Notifier;
@@ -829,4 +829,60 @@ async fn rpc_totals_accumulate_across_saves(pool: PgPool) {
     escrow_db::rpc_metrics::add(&pool, &[row(2)]).await.unwrap();
     escrow_db::rpc_metrics::add(&pool, &[row(3)]).await.unwrap();
     assert_eq!(escrow_db::rpc_metrics::all(&pool).await.unwrap(), [row(5)]);
+}
+
+struct SlowRunner {
+    delay: std::time::Duration,
+    started: tokio::sync::Notify,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait]
+impl ReviewRunner for SlowRunner {
+    async fn run(&self, _pr_id: i64, _force: bool) -> Result<String, ReviewFailure> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.started.notify_waiters();
+        tokio::time::sleep(self.delay).await;
+        Ok("ok".into())
+    }
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_slow_job_extends_its_lease_so_no_second_worker_claims_it(pool: PgPool) {
+    let w = world(pool.clone()).await;
+    // Handler runs for 1.6s against a 1s lease, with heartbeat every 200ms.
+    let runner = Arc::new(SlowRunner {
+        delay: std::time::Duration::from_millis(1600),
+        started: tokio::sync::Notify::new(),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    jobs::enqueue(&pool, kinds::REVIEW, &json!({ "prId": 100, "force": true }), Utc::now(), 3, None).await.unwrap();
+
+    let stop = CancellationToken::new();
+    let q = tokio::spawn(run_queue_with_lease(
+        worker(&w, Some(runner.clone())),
+        stop.clone(),
+        2,
+        std::time::Duration::from_millis(20),
+        1,
+        std::time::Duration::from_millis(200),
+    ));
+
+    // Wait until the slow handler has started, then wait past the initial 1s lease window.
+    let notified = runner.started.notified();
+    if runner.calls.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+        tokio::time::timeout(std::time::Duration::from_secs(5), notified).await.expect("handler started");
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(1150)).await;
+
+    // Even after the initial 1s lease would have expired, another worker cannot claim it.
+    assert!(jobs::claim(&pool, &[kinds::REVIEW], 60).await.unwrap().is_none(), "heartbeat must keep the lease alive");
+
+    until(|| async { status_of(&pool, kinds::REVIEW).await == ["done"] }).await;
+    stop.cancel();
+    q.await.unwrap();
+
+    assert_eq!(runner.calls.load(std::sync::atomic::Ordering::SeqCst), 1, "handler ran exactly once");
+    let attempts: i32 = sqlx::query_scalar("SELECT attempts FROM jobs WHERE kind = 'review'").fetch_one(&pool).await.unwrap();
+    assert_eq!(attempts, 1, "no second claim occurred");
 }

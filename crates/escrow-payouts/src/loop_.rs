@@ -8,9 +8,11 @@ use escrow_db::payouts;
 use std::{future::Future, pin::Pin, task::Poll, time::Duration};
 use tokio_util::sync::CancellationToken;
 
-/// Exponential backoff between attempts of the same payout: 2 s, 4 s, 8 s, ... capped at 5 minutes.
+/// Exponential backoff between attempts of the same payout: 2 s, 4 s, 8 s, ... capped at 5 minutes,
+/// with symmetric ±20% random jitter (millisecond resolution) so retries after an RPC outage spread out.
 pub fn backoff(attempts: i32) -> Duration {
-    Duration::from_secs((1u64 << attempts.clamp(1, 20) as u32).min(300))
+    let base = Duration::from_secs((1u64 << attempts.clamp(1, 20) as u32).min(300));
+    escrow_core::backoff::jitter_duration(base, escrow_core::backoff::BACKOFF_JITTER_PCT)
 }
 
 /// Polls every future in this task, so one pass can run several releases at once without spawning (the futures
@@ -113,14 +115,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn backoff_doubles_and_caps() {
-        assert_eq!(backoff(1), Duration::from_secs(2));
-        assert_eq!(backoff(2), Duration::from_secs(4));
-        assert_eq!(backoff(3), Duration::from_secs(8));
-        assert_eq!(backoff(0), Duration::from_secs(2));
-        assert_eq!(backoff(9), Duration::from_secs(300));
-        assert_eq!(backoff(1000), Duration::from_secs(300));
-        assert_eq!(backoff(-5), Duration::from_secs(2));
+    fn backoff_doubles_caps_and_stays_within_jitter_bounds() {
+        for (attempts, low_ms, high_ms) in [
+            (-5, 1_600, 2_400),
+            (0, 1_600, 2_400),
+            (1, 1_600, 2_400),
+            (2, 3_200, 4_800),
+            (3, 6_400, 9_600),
+            (9, 240_000, 360_000),
+            (1000, 240_000, 360_000),
+        ] {
+            let (low, high) = (Duration::from_millis(low_ms), Duration::from_millis(high_ms));
+            for _ in 0..200 {
+                let d = backoff(attempts);
+                assert!((low..=high).contains(&d), "attempts={attempts}: {d:?} outside [{low:?}, {high:?}]");
+            }
+        }
+        let samples: std::collections::HashSet<u128> = (0..200).map(|_| backoff(9).as_millis()).collect();
+        assert!(samples.len() > 1, "expected jittered backoff to vary");
     }
 
     #[tokio::test]

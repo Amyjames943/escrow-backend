@@ -14,7 +14,7 @@ use escrow_engine::{
     ops::AlertSender,
     worker::{WorkerDeps, handle_job},
 };
-use escrow_payouts::{RetryTable, relayer_pass};
+use escrow_payouts::relayer_pass;
 use escrow_testkit::seed;
 use serde_json::json;
 use sqlx::PgPool;
@@ -107,7 +107,7 @@ async fn a_merge_webhook_ends_in_a_confirmed_payout_a_paid_card_and_a_paid_comme
 
     // 2. the relayer submits the release and waits for it
     let relayer = Relayer { pool: pool.clone(), seen: Mutex::default() };
-    assert_eq!(relayer_pass(&w.payouts(), &relayer, &mut RetryTable::default(), Instant::now()).await.unwrap(), 1);
+    assert_eq!(relayer_pass(&w.payouts(), &relayer, chrono::Utc::now()).await.unwrap(), 1);
     let p = payouts::for_bounty(&pool, 4).await.unwrap().unwrap();
     let mut statuses = relayer.seen.lock().unwrap().clone();
     statuses.push(p.status.clone());
