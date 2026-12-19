@@ -703,3 +703,70 @@ async fn single_job_is_never_claimed_by_two_workers_concurrently(pool: PgPool) {
     }
     assert_eq!(claimed.len(), 1, "exactly one worker claims the single job");
 }
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn extend_lease_only_renews_while_owned_on_the_same_attempt(pool: PgPool) {
+    jobs::enqueue(&pool, "k", &payload(), Utc::now(), 3, None).await.unwrap();
+    let j = jobs::claim(&pool, &["k"], 2).await.unwrap().unwrap();
+    assert_eq!(j.attempts, 1);
+
+    // Owner extends the lease.
+    assert!(jobs::extend_lease(&pool, j.id, j.attempts, 120).await.unwrap());
+    let extended: bool = sqlx::query_scalar("SELECT locked_until > now() + interval '60 seconds' FROM jobs WHERE id = $1")
+        .bind(j.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(extended, "locked_until moved forward");
+
+    // Wrong attempt count is rejected.
+    assert!(!jobs::extend_lease(&pool, j.id, j.attempts + 1, 120).await.unwrap());
+
+    // Simulate expiry and reclaim by another worker (attempts becomes 2).
+    sqlx::query("UPDATE jobs SET locked_until = now() - interval '1 second' WHERE id = $1").bind(j.id).execute(&pool).await.unwrap();
+    let reclaimed = jobs::claim(&pool, &["k"], 30).await.unwrap().unwrap();
+    assert_eq!((reclaimed.id, reclaimed.attempts), (j.id, 2));
+
+    // The stale first owner cannot extend anymore; the new owner can.
+    assert!(!jobs::extend_lease(&pool, j.id, 1, 120).await.unwrap(), "stale attempt must not extend");
+    assert!(jobs::extend_lease(&pool, j.id, 2, 120).await.unwrap(), "current owner extends");
+
+    // Once completed, extending is refused.
+    jobs::complete(&pool, j.id).await.unwrap();
+    assert!(!jobs::extend_lease(&pool, j.id, 2, 120).await.unwrap(), "done job cannot be extended");
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn dead_jobs_can_be_listed_and_requeued_with_fresh_attempts(pool: PgPool) {
+    jobs::enqueue(&pool, "webhook", &serde_json::json!({"id": "d1", "event": "ping"}), Utc::now(), 1, Some("webhook:d1")).await.unwrap();
+    jobs::enqueue(&pool, "card.refresh", &serde_json::json!({"bountyId": 4}), Utc::now(), 1, Some("card:4")).await.unwrap();
+    let j1 = jobs::claim(&pool, &["webhook"], 60).await.unwrap().unwrap();
+    let j2 = jobs::claim(&pool, &["card.refresh"], 60).await.unwrap().unwrap();
+    jobs::fail(&pool, j1.id, "boom 1", 1).await.unwrap();
+    jobs::fail(&pool, j2.id, "boom 2", 1).await.unwrap();
+
+    // Newest-first listing with status and kind filters and keyset cursor.
+    let dead = jobs::list(&pool, &jobs::ListFilter { status: "dead", kind: None, cursor: None, limit: 1 }).await.unwrap();
+    assert_eq!(dead.len(), 2, "limit + 1 probe indicates another page");
+    assert_eq!(dead[0].id, j2.id);
+    let page2 = jobs::list(&pool, &jobs::ListFilter { status: "dead", kind: None, cursor: Some(j2.id), limit: 1 }).await.unwrap();
+    assert_eq!(page2.len(), 1);
+    assert_eq!(page2[0].id, j1.id);
+    let only_card =
+        jobs::list(&pool, &jobs::ListFilter { status: "dead", kind: Some("card.refresh"), cursor: None, limit: 10 }).await.unwrap();
+    assert_eq!(only_card.len(), 1);
+    assert_eq!(only_card[0].id, j2.id);
+
+    // Requeuing resets status, attempts, last_error, and wakes listeners via NOTIFY.
+    let mut listener = jobs::listen(&pool).await.unwrap();
+    assert_eq!(jobs::requeue_dead(&pool, j1.id).await.unwrap(), jobs::RequeueOutcome::Requeued);
+    tokio::time::timeout(std::time::Duration::from_secs(5), listener.recv()).await.expect("requeue notifies workers").unwrap();
+
+    let refreshed = jobs::get(&pool, j1.id).await.unwrap().unwrap();
+    assert_eq!((refreshed.status.as_str(), refreshed.attempts, refreshed.last_error.as_deref()), ("queued", 0, None));
+    assert_eq!(jobs::requeue_dead(&pool, j1.id).await.unwrap(), jobs::RequeueOutcome::NotDead, "already queued");
+
+    // Requeuing when another queued job already holds the same dedupe_key returns DuplicateQueued.
+    jobs::enqueue(&pool, "card.refresh", &serde_json::json!({"bountyId": 4}), Utc::now(), 5, Some("card:4")).await.unwrap();
+    assert_eq!(jobs::requeue_dead(&pool, j2.id).await.unwrap(), jobs::RequeueOutcome::DuplicateQueued);
+}

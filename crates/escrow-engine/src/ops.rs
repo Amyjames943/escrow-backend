@@ -160,7 +160,10 @@ pub async fn collect_alerts(db: &Db, a: &AlertInputs) -> Result<Vec<Alert>, sqlx
     }
     let dead = jobs::count_dead(&db.pool).await?;
     if dead > 0 {
-        out.push(Alert::new("jobs_dead", format!("{dead} background job(s) gave up and are dead (see the jobs table)")));
+        out.push(Alert::new(
+            "jobs_dead",
+            format!("{dead} background job(s) gave up and are dead (inspect via GET /admin/jobs?status=dead)"),
+        ));
     }
     // Alert on any new anomalies in the last 24 hours
     let anomaly_count = audit::count_anomalies_24h(&db.pool).await?;

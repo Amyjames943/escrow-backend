@@ -11,7 +11,7 @@ use sqlx::{
     postgres::{PgListener, PgPoolOptions},
 };
 
-const COLS: &str = "id, kind, payload, status, run_at, attempts, max_attempts, dedupe_key, last_error";
+const COLS: &str = "id, kind, payload, status, run_at, attempts, max_attempts, dedupe_key, last_error, created_at, updated_at";
 
 /// Postgres channel that wakes idle workers. Delivered only if the enqueuing transaction commits.
 const CHANNEL: &str = "escrow_jobs";
@@ -102,6 +102,25 @@ pub async fn claim<'e>(ex: impl PgExecutor<'e>, kinds: &[&str], lease_secs: i64)
     .await
 }
 
+/// Extends a running job's lease by `lease_secs` from now.
+///
+/// Guarded by `(id, attempts)` and `status = 'running'`, so a stalled worker whose lease already
+/// expired and was reclaimed by another worker (which incremented `attempts`), or whose job was
+/// already completed/failed/buried, cannot overwrite the current owner's lease.
+pub async fn extend_lease<'e>(ex: impl PgExecutor<'e>, id: i64, attempts: i32, lease_secs: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query(
+        "UPDATE jobs
+         SET locked_until = now() + make_interval(secs => $3), updated_at = now()
+         WHERE id = $1 AND status = 'running' AND attempts = $2",
+    )
+    .bind(id)
+    .bind(attempts)
+    .bind(lease_secs as f64)
+    .execute(ex)
+    .await
+    .map(|r| r.rows_affected() == 1)
+}
+
 pub async fn complete<'e>(ex: impl PgExecutor<'e>, id: i64) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE jobs SET status = 'done', locked_until = NULL, last_error = NULL, updated_at = now() WHERE id = $1")
         .bind(id)
@@ -157,4 +176,68 @@ pub async fn bury<'e>(ex: impl PgExecutor<'e>, id: i64, error: &str) -> Result<(
         .execute(ex)
         .await
         .map(|_| ())
+}
+
+pub async fn get<'e>(ex: impl PgExecutor<'e>, id: i64) -> Result<Option<Job>, sqlx::Error> {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {COLS} FROM jobs WHERE id = $1"))).bind(id).fetch_optional(ex).await
+}
+
+pub struct ListFilter<'a> {
+    pub status: &'a str,
+    pub kind: Option<&'a str>,
+    pub cursor: Option<i64>,
+    pub limit: i64,
+}
+
+/// Paginated list of jobs for admin inspection, newest first (`id DESC`).
+/// Returns up to `filter.limit + 1` rows so the caller can determine whether a next page exists.
+pub async fn list<'e>(ex: impl PgExecutor<'e>, filter: &ListFilter<'_>) -> Result<Vec<Job>, sqlx::Error> {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLS} FROM jobs
+         WHERE status = $1
+           AND ($2::text IS NULL OR kind = $2)
+           AND ($3::bigint IS NULL OR id < $3)
+         ORDER BY id DESC
+         LIMIT $4"
+    )))
+    .bind(filter.status)
+    .bind(filter.kind)
+    .bind(filter.cursor)
+    .bind(filter.limit + 1)
+    .fetch_all(ex)
+    .await
+}
+
+/// Outcome of [`requeue_dead`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequeueOutcome {
+    /// The dead job was reset to `queued` with fresh attempts and workers were notified.
+    Requeued,
+    /// No `dead` job existed with that id (missing or already changed state).
+    NotDead,
+    /// Another `queued` job already holds the same `dedupe_key`.
+    DuplicateQueued,
+}
+
+/// Resets a `dead` job back to `queued` with `attempts = 0`, `run_at = now()`,
+/// `locked_until = NULL`, and `last_error = NULL`, waking idle workers via `NOTIFY`.
+pub async fn requeue_dead<'e>(ex: impl PgExecutor<'e>, id: i64) -> Result<RequeueOutcome, sqlx::Error> {
+    let r = sqlx::query(
+        "WITH requeued AS (
+           UPDATE jobs
+           SET status = 'queued', attempts = 0, run_at = now(), locked_until = NULL, last_error = NULL, updated_at = now()
+           WHERE id = $1 AND status = 'dead'
+           RETURNING 1)
+         SELECT pg_notify($2, '') FROM requeued",
+    )
+    .bind(id)
+    .bind(CHANNEL)
+    .execute(ex)
+    .await;
+    match r {
+        Ok(done) if done.rows_affected() == 1 => Ok(RequeueOutcome::Requeued),
+        Ok(_) => Ok(RequeueOutcome::NotDead),
+        Err(e) if crate::is_unique_violation(&e) => Ok(RequeueOutcome::DuplicateQueued),
+        Err(e) => Err(e),
+    }
 }

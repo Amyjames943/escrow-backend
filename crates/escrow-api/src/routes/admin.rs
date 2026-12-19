@@ -450,3 +450,204 @@ pub async fn verify_audit(
         "status": "ok",
     })))
 }
+
+const JOB_STATUSES: [&str; 4] = ["queued", "running", "done", "dead"];
+const MAX_PAYLOAD_SUMMARY_CHARS: usize = 160;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JobsQuery {
+    status: Option<String>,
+    kind: Option<String>,
+    cursor: Option<String>,
+    limit: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JobView {
+    #[serde(serialize_with = "escrow_db::serde_helpers::i64_string")]
+    id: i64,
+    kind: String,
+    status: String,
+    payload_summary: String,
+    last_error: Option<String>,
+    attempts: i32,
+    max_attempts: i32,
+    dedupe_key: Option<String>,
+    run_at: chrono::DateTime<chrono::Utc>,
+    created_at: chrono::DateTime<chrono::Utc>,
+    updated_at: chrono::DateTime<chrono::Utc>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JobsPage {
+    items: Vec<JobView>,
+    next_cursor: Option<String>,
+}
+
+fn truncate_summary(s: &str, max: usize) -> String {
+    let mut chars = s.chars();
+    let head: String = chars.by_ref().take(max).collect();
+    if chars.next().is_some() { format!("{head}…") } else { head }
+}
+
+/// Concise, safe operator summary of a job payload (avoids returning megabytes of raw webhook JSON).
+pub(crate) fn payload_summary(kind: &str, payload: &serde_json::Value) -> String {
+    match kind {
+        engine_jobs::WEBHOOK => {
+            let mut parts = vec![];
+            if let Some(ev) = payload.get("event").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                parts.push(format!("event={ev}"));
+            }
+            if let Some(id) = payload.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                parts.push(format!("delivery={id}"));
+            }
+            if let Some(action) = payload.pointer("/payload/action").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                parts.push(format!("action={action}"));
+            }
+            if let Some(repo) = payload.pointer("/payload/repository/full_name").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                parts.push(format!("repo={repo}"));
+            }
+            if !parts.is_empty() {
+                return truncate_summary(&parts.join(" "), MAX_PAYLOAD_SUMMARY_CHARS);
+            }
+        }
+        engine_jobs::CARD_REFRESH | engine_jobs::PAYOUT_ANNOUNCE => {
+            if let Some(id) = payload.get("bountyId").and_then(|v| v.as_i64()) {
+                return format!("bountyId={id}");
+            }
+        }
+        engine_jobs::DISPUTE_COMMENT => {
+            let mut parts = vec![];
+            if let Some(id) = payload.get("bountyId").and_then(|v| v.as_i64()) {
+                parts.push(format!("bountyId={id}"));
+            }
+            if let Some(k) = payload.get("kind").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                parts.push(format!("kind={k}"));
+            }
+            if let Some(key) = payload.get("key").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                parts.push(format!("key={key}"));
+            }
+            if !parts.is_empty() {
+                return truncate_summary(&parts.join(" "), MAX_PAYLOAD_SUMMARY_CHARS);
+            }
+        }
+        engine_jobs::REVIEW => {
+            if let Some(id) = payload.get("prId").and_then(|v| v.as_i64()) {
+                let force = payload.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+                return format!("prId={id} force={force}");
+            }
+        }
+        _ => {}
+    }
+    truncate_summary(&payload.to_string(), MAX_PAYLOAD_SUMMARY_CHARS)
+}
+
+/// Lists background jobs by status (default `dead`), newest first, with keyset pagination (#92).
+pub async fn list_jobs(
+    State(s): State<AppState>,
+    Extension(ip): Extension<ClientIp>,
+    headers: HeaderMap,
+    q: Result<Query<JobsQuery>, axum::extract::rejection::QueryRejection>,
+) -> ApiResult<Json<JobsPage>> {
+    admin(&s, &headers, &ip, false).await?;
+    let Query(q) = q.map_err(|_| ApiError::bad_request("invalid query"))?;
+    let status = match q.status.as_deref() {
+        None => "dead",
+        Some(v) if JOB_STATUSES.contains(&v) => v,
+        Some(_) => return Err(ApiError::bad_request("invalid status")),
+    };
+    if q.kind.as_deref().is_some_and(|k| k.is_empty() || k.chars().count() > 100) {
+        return Err(ApiError::bad_request("invalid kind"));
+    }
+    let cursor = match q.cursor.as_deref() {
+        None => None,
+        Some(c) if digits(c, 18) => Some(c.parse::<i64>().map_err(|_| ApiError::bad_request("invalid cursor"))?),
+        Some(_) => return Err(ApiError::bad_request("invalid cursor")),
+    };
+    let limit = match q.limit.as_deref() {
+        None => 50,
+        Some(l) => l.parse::<i64>().ok().filter(|n| (1..=100).contains(n)).ok_or_else(|| ApiError::bad_request("invalid limit"))?,
+    };
+    let filter = jobs::ListFilter { status, kind: q.kind.as_deref(), cursor, limit };
+    let mut rows = jobs::list(&s.db.pool, &filter).await?;
+    let more = rows.len() as i64 > limit;
+    rows.truncate(limit as usize);
+    let next_cursor = if more { rows.last().map(|r| r.id.to_string()) } else { None };
+    let items = rows
+        .into_iter()
+        .map(|j| JobView {
+            payload_summary: payload_summary(&j.kind, &j.payload),
+            id: j.id,
+            kind: j.kind,
+            status: j.status,
+            last_error: j.last_error,
+            attempts: j.attempts,
+            max_attempts: j.max_attempts,
+            dedupe_key: j.dedupe_key,
+            run_at: j.run_at,
+            created_at: j.created_at,
+            updated_at: j.updated_at,
+        })
+        .collect();
+    Ok(Json(JobsPage { items, next_cursor }))
+}
+
+/// Resets a `dead` job back to `queued` with fresh attempts and writes an audit entry (#92).
+pub async fn requeue_job(
+    State(s): State<AppState>,
+    Extension(ip): Extension<ClientIp>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let a = admin(&s, &headers, &ip, true).await?;
+    if !digits(&id, 18) {
+        return Err(ApiError::not_found("job"));
+    }
+    let job_id: i64 = id.parse().map_err(|_| ApiError::not_found("job"))?;
+    let job = jobs::get(&s.db.pool, job_id).await?.ok_or_else(|| ApiError::not_found("job"))?;
+    if job.status != "dead" {
+        return Err(ApiError::conflict("wrong_state", &format!("job is {}", job.status)));
+    }
+    match jobs::requeue_dead(&s.db.pool, job_id).await? {
+        jobs::RequeueOutcome::Requeued => {
+            audit_log(&s, &a, "job.requeue", format!("job:{job_id}"), json!({ "kind": job.kind, "previousAttempts": job.attempts }))
+                .await?;
+            Ok(Json(json!({ "ok": true })))
+        }
+        jobs::RequeueOutcome::NotDead => Err(ApiError::conflict("wrong_state", "job changed while requeuing")),
+        jobs::RequeueOutcome::DuplicateQueued => {
+            Err(ApiError::conflict("already_queued", "a queued job with the same dedupe key already exists"))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn payload_summary_extracts_key_fields_and_truncates_large_payloads() {
+        let wh = json!({
+            "id": "delivery-42",
+            "event": "issue_comment",
+            "payload": {
+                "action": "created",
+                "repository": { "full_name": "acme/widgets" },
+                "huge": "x".repeat(5000)
+            }
+        });
+        assert_eq!(payload_summary(engine_jobs::WEBHOOK, &wh), "event=issue_comment delivery=delivery-42 action=created repo=acme/widgets");
+        assert_eq!(payload_summary(engine_jobs::CARD_REFRESH, &json!({ "bountyId": 7 })), "bountyId=7");
+        assert_eq!(payload_summary(engine_jobs::PAYOUT_ANNOUNCE, &json!({ "bountyId": 9 })), "bountyId=9");
+        assert_eq!(payload_summary(engine_jobs::REVIEW, &json!({ "prId": 12, "force": true })), "prId=12 force=true");
+        assert_eq!(
+            payload_summary(engine_jobs::DISPUTE_COMMENT, &json!({ "bountyId": 4, "kind": "rejected", "key": "rejected:d1" })),
+            "bountyId=4 kind=rejected key=rejected:d1"
+        );
+        let fallback = payload_summary("custom", &json!({ "blob": "a".repeat(500) }));
+        assert!(fallback.ends_with('…') && fallback.chars().count() == MAX_PAYLOAD_SUMMARY_CHARS + 1);
+    }
+}
