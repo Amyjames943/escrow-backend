@@ -197,7 +197,7 @@ Run the web app against it by pointing its `API_INTERNAL_URL` at this server; it
 | Sign-in | `GET /auth/login`, `GET /auth/callback`, `GET /auth/me`, `POST /auth/logout` |
 | Wallet | `POST /wallet/challenge`, `POST /wallet/verify`, `DELETE /wallet` |
 | Me | `GET /me/earnings`, `GET /me/funded` |
-| Funding | `GET /intents/{id}`, `POST /intents/{id}/build`, `POST /tx/submit`, `POST /bounties/{id}/release/build`, `POST /bounties/{id}/refund/build` |
+| Funding | `GET /intents/{id}`, `POST /intents/{id}/build`, `POST /tx/submit`, `POST /bounties/{id}/release/build`, `POST /bounties/{id}/refund/build`, `POST /bounties/{id}/extend/build` |
 | Admin | `GET /admin/disputes`, `POST /admin/disputes/{id}/open-onchain`, `…/resolve/build`, `…/reject`, `GET /admin/payouts`, `POST /admin/payouts/{id}/retry`, `GET /admin/status` |
 | GitHub | `POST /github/webhooks` |
 | Ops | `GET /health`, `GET /metrics` (Prometheus) |

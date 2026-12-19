@@ -328,6 +328,15 @@ impl TxBuilder for SorobanChain {
         self.prepare(maintainer, "refund", vec![scval::address(maintainer)?, scval::u64v(bounty_id)]).await
     }
 
+    async fn build_extend_deadline(&self, maintainer: &str, bounty_id: u64, new_deadline: u64) -> Result<BuiltTx, ChainError> {
+        let config = self.get_config().await?;
+        let bounty = self.get_bounty(bounty_id).await?;
+        if !config.allows_extension(bounty.deadline, new_deadline, tx::now_secs()) {
+            // the same text simulation would produce, so callers handle both alike
+            return Err(ChainError::Simulation("HostError: Error(Contract, #8)".into()));
+        }
+        let args = vec![scval::address(maintainer)?, scval::u64v(bounty_id), scval::u64v(new_deadline)];
+        self.prepare(maintainer, "extend_deadline", args).await
     async fn build_top_up(&self, maintainer: &str, bounty_id: u64, extra: i128) -> Result<BuiltTx, ChainError> {
         let args = vec![scval::address(maintainer)?, scval::u64v(bounty_id), scval::i128v(extra)];
         self.prepare(maintainer, "top_up", args).await

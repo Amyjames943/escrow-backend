@@ -70,6 +70,30 @@ pub async fn exists<'e>(ex: impl PgExecutor<'e>, action: &str, target: &str) -> 
     .await
 }
 
+/// Action of a treasury fee withdrawal seen on chain. The target is `token:{contract id}`.
+pub const FEES_WITHDRAWN: &str = "fees.withdrawn";
+
+/// Whether the withdrawal from this chain event is already recorded, so a replay writes nothing.
+pub async fn fee_withdrawal_recorded<'e>(ex: impl PgExecutor<'e>, event_id: &str) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM audit_log WHERE action = $1 AND data->>'eventId' = $2)")
+        .bind(FEES_WITHDRAWN)
+        .bind(event_id)
+        .fetch_one(ex)
+        .await
+}
+
+/// Running total of fees withdrawn for one token, in base units. The contract balance is lower than the
+/// bounty totals suggest by exactly this much.
+pub async fn fees_withdrawn_total<'e>(ex: impl PgExecutor<'e>, token: &str) -> Result<i128, sqlx::Error> {
+    let total: String =
+        sqlx::query_scalar("SELECT COALESCE(SUM((data->>'amount')::numeric), 0)::text FROM audit_log WHERE action = $1 AND target = $2")
+            .bind(FEES_WITHDRAWN)
+            .bind(format!("token:{token}"))
+            .fetch_one(ex)
+            .await?;
+    total.parse().map_err(|e: std::num::ParseIntError| sqlx::Error::Decode(Box::new(e)))
+}
+
 /// Returns recent audit entries, newest first.
 pub async fn recent<'e>(ex: impl PgExecutor<'e>, limit: i64) -> Result<Vec<crate::models::AuditEntry>, sqlx::Error> {
     sqlx::query_as(

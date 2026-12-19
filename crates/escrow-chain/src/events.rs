@@ -1,12 +1,12 @@
 //! Decoding of the contract's events (see `contracts/bounty_escrow/src/events.rs`).
 //!
-//! Only the five lifecycle events change what we show; `config`, `paused`, `unpaused` and `upgraded`
-//! are recognised and ignored. A *tracked* event that is malformed is an error, never a silent skip:
-//! the indexer would rather stop and alert than index something wrong.
+//! The five lifecycle events change what we show and `fees_withdrawn` goes to the audit log; `config`,
+//! `paused`, `unpaused` and `upgraded` are recognised and ignored. A *tracked* event that is malformed is an
+//! error, never a silent skip: the indexer would rather stop and alert than index something wrong.
 
 use crate::{
     error::ChainError,
-    scval::{Fields, read_symbol, read_u64},
+    scval::{Fields, read_address, read_symbol, read_u64},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use stellar_xdr::{Limits, ReadXdr, ScVal};
@@ -46,16 +46,24 @@ pub enum ChainEvent {
         fee: i128,
         maintainer_amount: i128,
     },
+    /// The treasury took accrued fees out of the contract. Not tied to any bounty.
+    FeesWithdrawn {
+        token: String,
+        treasury: String,
+        amount: i128,
+    },
 }
 
 impl ChainEvent {
-    pub fn bounty_id(&self) -> u64 {
+    /// The bounty the event belongs to; `None` for treasury events.
+    pub fn bounty_id(&self) -> Option<u64> {
         match self {
             Self::Funded { id, .. }
             | Self::Released { id, .. }
             | Self::Refunded { id, .. }
             | Self::Disputed { id, .. }
-            | Self::Resolved { id, .. } => *id,
+            | Self::Resolved { id, .. } => Some(*id),
+            Self::FeesWithdrawn { .. } => None,
         }
     }
 
@@ -66,6 +74,7 @@ impl ChainEvent {
             Self::Refunded { .. } => "refunded",
             Self::Disputed { .. } => "disputed",
             Self::Resolved { .. } => "resolved",
+            Self::FeesWithdrawn { .. } => "fees_withdrawn",
         }
     }
 }
@@ -106,6 +115,21 @@ pub fn decode_event(topics: &[ScVal], value: &ScVal) -> Result<Option<ChainEvent
     let Ok(name) = read_symbol(name) else {
         return Ok(None);
     };
+    // `fees_withdrawn` is keyed by token rather than bounty id: topics are (bounty, fees_withdrawn, token)
+    if name == "fees_withdrawn" {
+        let wrap = |e: ChainError| ChainError::Decode(format!("event {name}: {e}"));
+        let token = topics
+            .get(2)
+            .ok_or_else(|| ChainError::Decode(format!("event {name}: missing token topic")))
+            .and_then(read_address)
+            .map_err(wrap)?;
+        let f = Fields::of(value).map_err(wrap)?;
+        return Ok(Some(ChainEvent::FeesWithdrawn {
+            token,
+            treasury: f.address("treasury").map_err(wrap)?,
+            amount: f.i128("amount").map_err(wrap)?,
+        }));
+    }
     if !["funded", "released", "refunded", "disputed", "resolved"].contains(&name.as_str()) {
         return Ok(None);
     }
@@ -190,6 +214,20 @@ mod tests {
     const TOKEN: &str = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC";
 
     #[test]
+    fn decodes_a_fee_withdrawal_keyed_by_token() {
+        let treasury = identity(7).1.address();
+        let mut t = topics("fees_withdrawn", None);
+        t.push(address(TOKEN).unwrap());
+        let value = map_of(vec![("treasury", address(&treasury).unwrap()), ("amount", i128v(1_500_000))]);
+        let ev = decode_event(&t, &value).unwrap().unwrap();
+        assert_eq!((ev.kind(), ev.bounty_id()), ("fees_withdrawn", None));
+        assert_eq!(ev, ChainEvent::FeesWithdrawn { token: TOKEN.into(), treasury, amount: 1_500_000 });
+        // a tracked event with the wrong shape is an error, not a skip
+        assert!(decode_event(&topics("fees_withdrawn", None), &value).is_err());
+        assert!(decode_event(&t, &map_of(vec![("amount", i128v(1))])).is_err());
+    }
+
+    #[test]
     fn decodes_funded() {
         let (_, m) = identity(1);
         let ev = decode_event(&topics("funded", Some(4)), &funded_value(&m.address(), TOKEN)).unwrap().unwrap();
@@ -207,7 +245,7 @@ mod tests {
                 relayer_allowed: true
             }
         );
-        assert_eq!((ev.bounty_id(), ev.kind()), (4, "funded"));
+        assert_eq!((ev.bounty_id(), ev.kind()), (Some(4), "funded"));
     }
 
     #[test]
@@ -282,7 +320,7 @@ mod tests {
             value_b64: b64(&funded_value(&m.address(), TOKEN)),
             in_successful_contract_call: true,
         };
-        assert_eq!(raw.decode().unwrap().unwrap().bounty_id(), 9);
+        assert_eq!(raw.decode().unwrap().unwrap().bounty_id(), Some(9));
         let broken = RawEvent { value_b64: "!!!".into(), ..raw };
         assert!(broken.decode().is_err());
     }

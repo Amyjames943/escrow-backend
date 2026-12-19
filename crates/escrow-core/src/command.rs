@@ -25,6 +25,7 @@ pub enum Command {
     Fund { amount: i128, token: TokenSymbol, days: u32 },
     Topup { amount: i128 },
     Dispute { reason: String },
+    Extend { days: u32 },
     Review,
     Status,
     Help,
@@ -32,6 +33,13 @@ pub enum Command {
 }
 
 pub const DEFAULT_DAYS: u32 = 14;
+pub const USAGE: &str = "Usage: /bounty <amount> [USDC|XLM] [<days>d]";
+pub const EXTEND_USAGE: &str = "Usage: /bounty extend <days>d";
+
+/// `<1-3 digits>d`, in either case.
+fn parse_days(s: &str) -> Option<u32> {
+    let n = s.strip_suffix(['d', 'D'])?;
+    ((1..=3).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit())).then(|| n.parse().ok()).flatten()
 pub const USAGE: &str = "Usage: /bounty <amount> [USDC|XLM] [<days>d] | /bounty topup <amount>";
 
 /// Shared amount parser for `/bounty` and `/bounty topup`.
@@ -70,6 +78,18 @@ pub fn parse_command(body: &str) -> Option<Command> {
             Command::Dispute { reason: reason.to_string() }
         });
     }
+    if head == "extend" {
+        let days = match &rest[1..] {
+            [p] => parse_days(p),
+            _ => None,
+        };
+        return Some(match days {
+            Some(0) => Command::Error("Duration must be at least 1 day.".into()),
+            Some(days) => Command::Extend { days },
+            None => Command::Error(EXTEND_USAGE.into()),
+        });
+    }
+    let amount = match to_base_units(rest[0]) {
     if head == "topup" {
         let Some(raw) = rest.get(1) else {
             return Some(Command::Error(format!("Please give an amount. {USAGE}")));
@@ -91,8 +111,8 @@ pub fn parse_command(body: &str) -> Option<Command> {
             token = TokenSymbol::Usdc;
         } else if up == "XLM" {
             token = TokenSymbol::Xlm;
-        } else if let Some(n) = up.strip_suffix('D').filter(|n| (1..=3).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit())) {
-            days = n.parse().unwrap_or(0);
+        } else if let Some(n) = parse_days(p) {
+            days = n;
         } else {
             return Some(Command::Error(format!("Unrecognised \"{p}\". {USAGE}")));
         }
@@ -151,6 +171,20 @@ mod tests {
     }
 
     #[test]
+    fn extend_takes_exactly_one_duration() {
+        assert_eq!(parse_command("/bounty extend 7d"), Some(Command::Extend { days: 7 }));
+        assert_eq!(parse_command("/Bounty EXTEND 30D"), Some(Command::Extend { days: 30 }));
+        for bad in [
+            "/bounty extend",
+            "/bounty extend 7",
+            "/bounty extend d",
+            "/bounty extend -1d",
+            "/bounty extend 1000d",
+            "/bounty extend 7d now",
+        ] {
+            assert!(matches!(parse_command(bad), Some(Command::Error(m)) if m.contains("extend <days>d")), "{bad}");
+        }
+        assert!(matches!(parse_command("/bounty extend 0d"), Some(Command::Error(m)) if m.contains("at least 1 day")));
     fn topup_reuses_the_amount_parser() {
         assert_eq!(parse_command("/bounty topup 25"), Some(Command::Topup { amount: 250_000_000 }));
         assert_eq!(parse_command("/bounty TOPUP 0.5"), Some(Command::Topup { amount: 5_000_000 }));
