@@ -1130,7 +1130,9 @@ async fn a_release_is_built_only_for_a_payout_waiting_on_the_maintainer(pool: Pg
 async fn admin_routes_refuse_everyone_but_admins(pool: PgPool) {
     let e = env(pool.clone(), true, vec![]);
     let user = signed_in(&e, 1, "plain", None, false).await;
-    for (m, uri) in [(Method::GET, "/admin/disputes"), (Method::GET, "/admin/payouts"), (Method::GET, "/admin/status")] {
+    for (m, uri) in
+        [(Method::GET, "/admin/disputes"), (Method::GET, "/admin/payouts"), (Method::GET, "/admin/jobs"), (Method::GET, "/admin/status")]
+    {
         assert_eq!(call(&e.app, m, uri, &[], None).await.status, StatusCode::UNAUTHORIZED, "{uri}");
         let r = call(&e.app, Method::GET, uri, &user.hdrs(false), None).await;
         assert_eq!((r.status, r.body["error"]["code"].clone()), (StatusCode::FORBIDDEN, json!("forbidden")), "{uri}");
@@ -1140,6 +1142,7 @@ async fn admin_routes_refuse_everyone_but_admins(pool: PgPool) {
         "/admin/disputes/abcdefghij1234/reject",
         "/admin/payouts/abcdefghij1234/retry",
         "/admin/payouts/abcdefghij1234/reconcile",
+        "/admin/jobs/1/requeue",
     ] {
         assert_eq!(
             call(&e.app, Method::POST, uri, &user.hdrs(true), Some(json!({ "arbiterAddress": "x", "note": "x" }))).await.status,
@@ -1592,6 +1595,95 @@ async fn the_admin_status_counts_jobs_waiting_for_the_github_app(pool: PgPool) {
     escrow_engine::jobs::enqueue_card_refresh(&pool, 4).await.unwrap();
     let r = get_admin(&e, &admin, "/admin/status").await;
     assert_eq!(r.body["waitingForGithub"].as_i64(), Some(1));
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn admin_can_list_dead_jobs_and_requeue_with_csrf_and_audit(pool: PgPool) {
+    let e = env(pool.clone(), true, vec![]);
+    let admin = signed_in(&e, 1, "arb", None, true).await;
+    let plain = signed_in(&e, 2, "plain", None, false).await;
+
+    // Seed two dead jobs and one queued job.
+    escrow_db::jobs::enqueue(
+        &pool,
+        "webhook",
+        &json!({
+            "id": "delivery-92",
+            "event": "issue_comment",
+            "payload": { "action": "created", "repository": { "full_name": "acme/widgets" }, "secret_blob": "x".repeat(1000) }
+        }),
+        Utc::now(),
+        2,
+        Some("webhook:delivery-92"),
+    )
+    .await
+    .unwrap();
+    escrow_db::jobs::enqueue(&pool, "card.refresh", &json!({ "bountyId": 42 }), Utc::now(), 1, Some("card:42")).await.unwrap();
+    escrow_db::jobs::enqueue(&pool, "review", &json!({ "prId": 7, "force": false }), Utc::now(), 3, Some("review:7")).await.unwrap();
+
+    let wh = escrow_db::jobs::claim(&pool, &["webhook"], 60).await.unwrap().unwrap();
+    escrow_db::jobs::bury(&pool, wh.id, "github 500").await.unwrap();
+    let card = escrow_db::jobs::claim(&pool, &["card.refresh"], 60).await.unwrap().unwrap();
+    escrow_db::jobs::fail(&pool, card.id, "card timeout", 1).await.unwrap();
+
+    // Admin and auth checks on GET /admin/jobs.
+    assert_eq!(get(&e, "/admin/jobs?status=dead").await.status, StatusCode::UNAUTHORIZED);
+    let non_admin_get = call(&e.app, Method::GET, "/admin/jobs?status=dead", &plain.hdrs(false), None).await;
+    assert_eq!((non_admin_get.status, non_admin_get.body["error"]["code"].clone()), (StatusCode::FORBIDDEN, json!("forbidden")));
+
+    // Default status is `dead`; newest first, safe payload summary without raw webhook blob.
+    let listed = get_admin(&e, &admin, "/admin/jobs?status=dead").await;
+    assert_eq!(listed.status, StatusCode::OK);
+    let items = listed.body["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert!(listed.body["nextCursor"].is_null());
+    assert_eq!(items[0]["id"], card.id.to_string());
+    assert_eq!(items[0]["kind"], "card.refresh");
+    assert_eq!(items[0]["payloadSummary"], "bountyId=42");
+    assert_eq!(items[0]["lastError"], "card timeout");
+    assert_eq!(items[0]["attempts"], 1);
+    assert_eq!(items[1]["id"], wh.id.to_string());
+    assert_eq!(items[1]["kind"], "webhook");
+    assert_eq!(items[1]["payloadSummary"], "event=issue_comment delivery=delivery-92 action=created repo=acme/widgets");
+    assert!(!listed.text.contains("secret_blob"), "raw webhook body must not be echoed");
+
+    // Pagination, kind filter, and bad query rejections.
+    let p1 = get_admin(&e, &admin, "/admin/jobs?status=dead&limit=1").await;
+    assert_eq!(p1.body["items"].as_array().unwrap().len(), 1);
+    let cursor = p1.body["nextCursor"].as_str().expect("nextCursor present");
+    let p2 = get_admin(&e, &admin, &format!("/admin/jobs?status=dead&limit=1&cursor={cursor}")).await;
+    assert_eq!(p2.body["items"].as_array().unwrap().len(), 1);
+    assert!(p2.body["nextCursor"].is_null());
+    assert_eq!(get_admin(&e, &admin, "/admin/jobs?status=dead&kind=webhook").await.body["items"].as_array().unwrap().len(), 1);
+    for bad in ["?status=bogus", "?limit=0", "?limit=101", "?cursor=abc", "?kind="] {
+        assert_eq!(get_admin(&e, &admin, &format!("/admin/jobs{bad}")).await.status, StatusCode::BAD_REQUEST, "{bad}");
+    }
+
+    // Auth, admin, and CSRF checks on POST /admin/jobs/{id}/requeue.
+    let requeue_uri = format!("/admin/jobs/{}/requeue", wh.id);
+    assert_eq!(call(&e.app, Method::POST, &requeue_uri, &[], None).await.status, StatusCode::UNAUTHORIZED);
+    let no_csrf = call(&e.app, Method::POST, &requeue_uri, &admin.hdrs(false), None).await;
+    assert_eq!((no_csrf.status, no_csrf.body["error"]["code"].clone()), (StatusCode::FORBIDDEN, json!("csrf")));
+    let non_admin_post = call(&e.app, Method::POST, &requeue_uri, &plain.hdrs(true), None).await;
+    assert_eq!((non_admin_post.status, non_admin_post.body["error"]["code"].clone()), (StatusCode::FORBIDDEN, json!("forbidden")));
+
+    // Admin with valid CSRF requeues the dead job with fresh attempts and logs an audit entry.
+    let ok = call(&e.app, Method::POST, &requeue_uri, &admin.hdrs(true), None).await;
+    assert_eq!((ok.status, ok.body["ok"].clone()), (StatusCode::OK, json!(true)));
+    let updated = escrow_db::jobs::get(&pool, wh.id).await.unwrap().unwrap();
+    assert_eq!((updated.status.as_str(), updated.attempts, updated.last_error.as_deref()), ("queued", 0, None));
+    assert!(audit::exists(&pool, "job.requeue", &format!("job:{}", wh.id)).await.unwrap(), "requeue must be audit-logged");
+
+    // Requeuing a non-dead job returns 409 wrong_state; invalid/missing id returns 404.
+    let again = call(&e.app, Method::POST, &requeue_uri, &admin.hdrs(true), None).await;
+    assert_eq!((again.status, again.body["error"]["code"].clone()), (StatusCode::CONFLICT, json!("wrong_state")));
+    assert_eq!(call(&e.app, Method::POST, "/admin/jobs/999999/requeue", &admin.hdrs(true), None).await.status, StatusCode::NOT_FOUND);
+    assert_eq!(call(&e.app, Method::POST, "/admin/jobs/not-a-number/requeue", &admin.hdrs(true), None).await.status, StatusCode::NOT_FOUND);
+
+    // Requeuing when another queued job already holds the same dedupe key returns 409 already_queued.
+    escrow_db::jobs::enqueue(&pool, "card.refresh", &json!({ "bountyId": 42 }), Utc::now(), 5, Some("card:42")).await.unwrap();
+    let dup = call(&e.app, Method::POST, &format!("/admin/jobs/{}/requeue", card.id), &admin.hdrs(true), None).await;
+    assert_eq!((dup.status, dup.body["error"]["code"].clone()), (StatusCode::CONFLICT, json!("already_queued")));
 }
 
 // ================= webhooks =================

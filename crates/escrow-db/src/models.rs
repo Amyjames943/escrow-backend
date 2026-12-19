@@ -249,6 +249,8 @@ pub struct Job {
     pub max_attempts: i32,
     pub dedupe_key: Option<String>,
     pub last_error: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
 }
 
 /// SQL column list for [`Bounty`]; the amount is cast to text so it decodes exactly.
