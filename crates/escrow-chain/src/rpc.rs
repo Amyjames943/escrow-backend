@@ -4,8 +4,72 @@ use crate::{error::ChainError, events::decode_scval};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::{
+    collections::BTreeMap,
+    sync::{Mutex, MutexGuard, PoisonError},
+    time::{Duration, Instant},
+};
 use stellar_xdr::{Limits, ReadXdr, ScVal, SorobanAuthorizationEntry, SorobanTransactionData};
+
+// ---- call statistics ----
+
+/// Upper bounds of the latency histogram, in milliseconds.
+pub const LATENCY_BUCKETS_MS: [u64; 9] = [50, 100, 250, 500, 1_000, 2_500, 5_000, 10_000, 30_000];
+pub const SERIES_SUCCESS: &str = "success";
+pub const SERIES_ERROR: &str = "error";
+pub const SERIES_SUM_MICROS: &str = "sum_micros";
+
+pub fn bucket_series(upper_ms: u64) -> String {
+    format!("le_{upper_ms}")
+}
+
+/// Calls to one RPC method that have not been persisted yet.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct MethodStats {
+    pub successes: u64,
+    pub errors: u64,
+    pub sum_micros: u64,
+    /// per bucket, not cumulative; a call slower than every bound is only in `successes`/`errors`
+    pub buckets: [u64; LATENCY_BUCKETS_MS.len()],
+}
+
+impl MethodStats {
+    fn observe(&mut self, ok: bool, took: Duration) {
+        *if ok { &mut self.successes } else { &mut self.errors } += 1;
+        self.sum_micros += took.as_micros() as u64;
+        if let Some(slot) = self.buckets.get_mut(LATENCY_BUCKETS_MS.partition_point(|&ms| Duration::from_millis(ms) < took)) {
+            *slot += 1;
+        }
+    }
+
+    fn merge(&mut self, other: &Self) {
+        self.successes += other.successes;
+        self.errors += other.errors;
+        self.sum_micros += other.sum_micros;
+        self.buckets.iter_mut().zip(other.buckets).for_each(|(a, b)| *a += b);
+    }
+}
+
+/// Process-wide, keyed by method name (a handful of literals), so memory is constant.
+static STATS: Mutex<BTreeMap<String, MethodStats>> = Mutex::new(BTreeMap::new());
+
+fn stats() -> MutexGuard<'static, BTreeMap<String, MethodStats>> {
+    // counters stay usable even if a holder panicked
+    STATS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Hands over everything recorded since the last call.
+pub fn take_stats() -> BTreeMap<String, MethodStats> {
+    std::mem::take(&mut *stats())
+}
+
+/// Puts back what [`take_stats`] returned when it could not be persisted.
+pub fn restore_stats(taken: BTreeMap<String, MethodStats>) {
+    let mut current = stats();
+    for (method, s) in taken {
+        current.entry(method).or_default().merge(&s);
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct RetryPolicy {
@@ -58,7 +122,15 @@ impl RpcClient {
         }
     }
 
+    /// Every attempt is counted, retries included: that is what shows a struggling RPC.
     async fn call_once<T: DeserializeOwned>(&self, method: &str, params: &Value) -> Result<T, ChainError> {
+        let started = Instant::now();
+        let result = self.send(method, params).await;
+        stats().entry(method.to_string()).or_default().observe(result.is_ok(), started.elapsed());
+        result
+    }
+
+    async fn send<T: DeserializeOwned>(&self, method: &str, params: &Value) -> Result<T, ChainError> {
         let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
         let resp = self.http.post(&self.url).json(&body).send().await?;
         let status = resp.status();
@@ -233,6 +305,42 @@ pub fn describe_tx_error(error_result_b64: Option<&str>) -> String {
         .map_or_else(|| "rejected".into(), |r| r.result.name().to_string())
 }
 
+/// `getFeeStats` percentiles of the inclusion fees the network has recently accepted (stroops).
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FeeStatsWire {
+    #[serde(default)]
+    pub last_ledger_base_fee: u32,
+    #[serde(default)]
+    pub p50_accepted_fee: u32,
+    #[serde(default)]
+    pub p70_accepted_fee: u32,
+    #[serde(default)]
+    pub p80_accepted_fee: u32,
+    #[serde(default)]
+    pub p90_accepted_fee: u32,
+    #[serde(default)]
+    pub p95_accepted_fee: u32,
+    #[serde(default)]
+    pub p99_accepted_fee: u32,
+    #[serde(default)]
+    pub max_accepted_fee: u32,
+}
+
+impl FeeStatsWire {
+    /// The inclusion fee to bid: a recent percentile, never above `cap`, never below `floor`.
+    pub fn inclusion_fee(&self, cap: u32, floor: u32) -> u32 {
+        self.p70_accepted_fee.clamp(floor, cap)
+    }
+}
+
+impl RpcClient {
+    /// Reads `getFeeStats` so callers can bid an inclusion fee the network is actually accepting.
+    pub async fn get_fee_stats(&self) -> Result<FeeStatsWire, ChainError> {
+        self.call("getFeeStats", json!({}), Some(RetryPolicy::DEFAULT_READ)).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -292,6 +400,20 @@ mod tests {
     }
 
     #[test]
+    fn call_statistics_bucket_by_latency_and_survive_a_failed_save() {
+        let mut s = MethodStats::default();
+        s.observe(true, Duration::from_millis(50));
+        s.observe(false, Duration::from_millis(51));
+        s.observe(true, Duration::from_secs(60));
+        assert_eq!((s.successes, s.errors), (2, 1));
+        assert_eq!(s.buckets[..3], [1, 1, 0], "a bound is inclusive");
+        assert_eq!(s.buckets.iter().sum::<u64>(), 2, "slower than every bound is only in +Inf");
+
+        restore_stats(BTreeMap::from([("test.method".to_string(), s.clone())]));
+        assert_eq!(take_stats().remove("test.method"), Some(s));
+    }
+
+    #[test]
     fn describes_known_and_unknown_tx_errors() {
         assert_eq!(describe_tx_error(None), "rejected");
         assert_eq!(describe_tx_error(Some("not base64 xdr")), "rejected");
@@ -301,5 +423,21 @@ mod tests {
             ext: stellar_xdr::TransactionResultExt::V0,
         };
         assert_eq!(describe_tx_error(Some(&b64(&r))), "TxBadSeq");
+    }
+
+    #[test]
+    fn a_fake_fee_response_decodes_and_picks_a_capped_percentile() {
+        let w: FeeStatsWire = serde_json::from_value(json!({
+            "lastLedgerBaseFee": 100,
+            "p50AcceptedFee": 120,
+            "p70AcceptedFee": 250,
+            "p90AcceptedFee": 900,
+            "p99AcceptedFee": 5000,
+            "maxAcceptedFee": 20000
+        }))
+        .unwrap();
+        assert_eq!(w.inclusion_fee(10_000, 100), 250);
+        assert_eq!(w.inclusion_fee(200, 100), 200, "cap wins over the percentile");
+        assert_eq!(w.inclusion_fee(10_000, 300), 300, "floor wins over a low percentile");
     }
 }

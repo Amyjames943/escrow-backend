@@ -2,11 +2,12 @@
 //! second merged PR can never create a second payout. Every status change is a guarded UPDATE.
 
 use crate::{is_unique_violation, models::Payout, new_id};
+use chrono::{DateTime, Utc};
 use escrow_core::PayoutStatus;
 use serde::Serialize;
 use sqlx::{PgExecutor, Postgres, QueryBuilder};
 
-const COLS: &str = "id, bounty_id, pr_number, winner_github_id, winner_address, status, idempotency_key, tx_hash, attempts, last_error, created_at, updated_at, failure_notified_at";
+const COLS: &str = "id, bounty_id, pr_number, winner_github_id, winner_address, status, idempotency_key, tx_hash, attempts, last_error, created_at, updated_at, failure_notified_at, next_attempt_at";
 
 pub fn idempotency_key(bounty_id: i64) -> String {
     format!("release:{bounty_id}")
@@ -85,7 +86,7 @@ pub async fn mark_failed<'e>(ex: impl PgExecutor<'e>, id: &str, error: &str, bum
 
 pub async fn mark_confirmed<'e>(ex: impl PgExecutor<'e>, id: &str, tx_hash: Option<&str>) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE payouts SET status = 'CONFIRMED', tx_hash = COALESCE($2, tx_hash), last_error = NULL, updated_at = now() WHERE id = $1",
+        "UPDATE payouts SET status = 'CONFIRMED', tx_hash = COALESCE($2, tx_hash), last_error = NULL, next_attempt_at = NULL, updated_at = now() WHERE id = $1",
     )
     .bind(id)
     .bind(tx_hash)
@@ -128,9 +129,24 @@ pub async fn record_attempt_error<'e>(ex: impl PgExecutor<'e>, id: &str, error: 
         .map(|_| ())
 }
 
+/// Persists when the relayer may next attempt a transiently failed payout.
+pub async fn schedule_retry<'e>(ex: impl PgExecutor<'e>, id: &str, next_attempt_at: DateTime<Utc>) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE payouts SET next_attempt_at = $2, updated_at = now() WHERE id = $1")
+        .bind(id)
+        .bind(next_attempt_at)
+        .execute(ex)
+        .await
+        .map(|_| ())
+}
+
+/// Clears any persisted retry backoff so the payout has no stale schedule.
+pub async fn clear_retry<'e>(ex: impl PgExecutor<'e>, id: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE payouts SET next_attempt_at = NULL, updated_at = now() WHERE id = $1").bind(id).execute(ex).await.map(|_| ())
+}
+
 /// A submitted transaction that provably cannot land any more: forget its hash and submit afresh.
 pub async fn requeue<'e>(ex: impl PgExecutor<'e>, id: &str) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE payouts SET status = 'QUEUED', tx_hash = NULL, attempts = 0, last_error = NULL, updated_at = now() WHERE id = $1")
+    sqlx::query("UPDATE payouts SET status = 'QUEUED', tx_hash = NULL, attempts = 0, last_error = NULL, next_attempt_at = NULL, updated_at = now() WHERE id = $1")
         .bind(id)
         .execute(ex)
         .await
@@ -139,7 +155,7 @@ pub async fn requeue<'e>(ex: impl PgExecutor<'e>, id: &str) -> Result<(), sqlx::
 
 /// Admin retry: only a FAILED payout with no submitted transaction. Returns whether it was re-queued.
 pub async fn retry_failed<'e>(ex: impl PgExecutor<'e>, id: &str) -> Result<bool, sqlx::Error> {
-    sqlx::query("UPDATE payouts SET status = 'QUEUED', attempts = 0, last_error = NULL, updated_at = now() WHERE id = $1 AND status = 'FAILED' AND tx_hash IS NULL")
+    sqlx::query("UPDATE payouts SET status = 'QUEUED', attempts = 0, last_error = NULL, next_attempt_at = NULL, updated_at = now() WHERE id = $1 AND status = 'FAILED' AND tx_hash IS NULL")
         .bind(id)
         .execute(ex)
         .await
@@ -151,7 +167,7 @@ pub async fn retry_failed<'e>(ex: impl PgExecutor<'e>, id: &str) -> Result<bool,
 /// Guarded to a FAILED row with a hash; returns whether the row was re-queued.
 pub async fn requeue_failed_with_hash<'e>(ex: impl PgExecutor<'e>, id: &str) -> Result<bool, sqlx::Error> {
     sqlx::query(
-        "UPDATE payouts SET status = 'QUEUED', tx_hash = NULL, attempts = 0, last_error = NULL, updated_at = now()
+        "UPDATE payouts SET status = 'QUEUED', tx_hash = NULL, attempts = 0, last_error = NULL, next_attempt_at = NULL, updated_at = now()
          WHERE id = $1 AND status = 'FAILED' AND tx_hash IS NOT NULL",
     )
     .bind(id)
@@ -163,7 +179,7 @@ pub async fn requeue_failed_with_hash<'e>(ex: impl PgExecutor<'e>, id: &str) -> 
 /// The indexer saw the release on chain: whatever state we were in, the payout is done.
 pub async fn confirm_from_chain<'e>(ex: impl PgExecutor<'e>, bounty_id: i64, tx_hash: &str, winner: &str) -> Result<u64, sqlx::Error> {
     sqlx::query(
-        "UPDATE payouts SET status = 'CONFIRMED', tx_hash = $2, winner_address = $3, updated_at = now()
+        "UPDATE payouts SET status = 'CONFIRMED', tx_hash = $2, winner_address = $3, next_attempt_at = NULL, updated_at = now()
          WHERE bounty_id = $1 AND status IN ('QUEUED','SUBMITTED','AWAITING_MAINTAINER')",
     )
     .bind(bounty_id)
@@ -191,7 +207,7 @@ pub async fn confirm_from_chain_returning<'e>(
              WHERE bounty_id = $1 AND status IN ('QUEUED','SUBMITTED','AWAITING_MAINTAINER')
          ),
          upd AS (
-             UPDATE payouts SET status = 'CONFIRMED', tx_hash = $2, winner_address = $3, updated_at = now()
+             UPDATE payouts SET status = 'CONFIRMED', tx_hash = $2, winner_address = $3, next_attempt_at = NULL, updated_at = now()
              WHERE bounty_id = $1 AND status IN ('QUEUED','SUBMITTED','AWAITING_MAINTAINER')
              RETURNING id
          )
@@ -204,11 +220,16 @@ pub async fn confirm_from_chain_returning<'e>(
     .await
 }
 
-/// Payouts the relayer should work on, oldest first.
-pub async fn due<'e>(ex: impl PgExecutor<'e>, limit: i64) -> Result<Vec<Payout>, sqlx::Error> {
+/// Payouts the relayer should work on at `now`, oldest first, excluding those still backing off.
+pub async fn due<'e>(ex: impl PgExecutor<'e>, now: DateTime<Utc>, limit: i64) -> Result<Vec<Payout>, sqlx::Error> {
     sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT {COLS} FROM payouts WHERE status IN ('QUEUED','SUBMITTED') ORDER BY created_at LIMIT $1"
+        "SELECT {COLS} FROM payouts
+         WHERE status IN ('QUEUED','SUBMITTED')
+           AND (next_attempt_at IS NULL OR next_attempt_at <= $1)
+         ORDER BY created_at
+         LIMIT $2"
     )))
+    .bind(now)
     .bind(limit)
     .fetch_all(ex)
     .await
@@ -250,6 +271,19 @@ pub async fn pending_for_winner<'e>(ex: impl PgExecutor<'e>, github_id: i64) -> 
         "SELECT {COLS} FROM payouts WHERE winner_github_id = $1 AND status = 'PENDING_WALLET' ORDER BY created_at"
     )))
     .bind(github_id)
+    .fetch_all(ex)
+    .await
+}
+
+/// Payouts still in `PENDING_WALLET` whose winner already has a wallet linked.
+pub async fn pending_with_wallet<'e>(ex: impl PgExecutor<'e>, limit: i64) -> Result<Vec<Payout>, sqlx::Error> {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLS} FROM payouts
+         WHERE status = 'PENDING_WALLET'
+           AND EXISTS (SELECT 1 FROM users u WHERE u.github_id = payouts.winner_github_id AND u.wallet IS NOT NULL)
+         ORDER BY created_at LIMIT $1"
+    )))
+    .bind(limit)
     .fetch_all(ex)
     .await
 }

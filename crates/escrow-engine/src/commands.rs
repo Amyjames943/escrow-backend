@@ -3,13 +3,14 @@
 use crate::{error::EngineError, ports::ReviewScheduler};
 use chrono::{DateTime, Duration, Utc};
 use escrow_chain::ChainReader;
+use escrow_core::{BountyStatus, PayoutStatus};
 use escrow_core::{
     BountyStatus,
     amounts::display,
-    command::{Command, TokenSymbol, parse_command},
+    command::{Command, DEFAULT_DAYS, TokenSymbol, parse_command},
     security::random_b64url,
 };
-use escrow_db::{Db, audit, bounties, disputes, github, intents, prs};
+use escrow_db::{Db, audit, bounties, disputes, github, intents, payouts, prs};
 use escrow_github::{GithubApi, payloads::IssueCommentEvent};
 use std::sync::Arc;
 
@@ -27,6 +28,14 @@ impl TokenTable {
         match t {
             TokenSymbol::Usdc => self.usdc.as_deref().filter(|a| !a.is_empty()),
             TokenSymbol::Xlm => self.xlm.as_deref().filter(|a| !a.is_empty()),
+        }
+    }
+
+    /// `USDC` / `XLM` for a configured token contract, else the contract id itself.
+    fn symbol<'a>(&self, address: &'a str) -> &'a str {
+        match [TokenSymbol::Usdc, TokenSymbol::Xlm].into_iter().find(|t| self.address(*t) == Some(address)) {
+            Some(t) => t.as_str(),
+            None => address,
         }
     }
 }
@@ -54,8 +63,10 @@ const WRITERS: [&str; 3] = ["admin", "maintain", "write"];
 const HELP: &str = "**SkillEscrow commands**\n\
 - `/bounty <amount> [USDC|XLM] [<days>d]` fund this issue, e.g. `/bounty 50 USDC 14d` (needs write access)\n\
 - `/bounty extend <days>d` push back the deadline of this issue's bounty (needs write access)\n\
+- `/bounty topup <amount>` raise an open bounty, e.g. `/bounty topup 25` (needs write access)\n\
+- `/bounty review` request an AI review of a PR linked to a bounty (PRs only, needs write access)\n\
 - `/bounty dispute <reason>` flag a problem on a bountied issue\n\
-- `/bounty review` request an AI review of a PR (PRs only, needs write access)\n\
+- `/bounty status` show this issue's bounty and what happens next\n\
 - `/bounty help`";
 
 /// What happened, as a short label for logs and tests. User mistakes get a friendly reply and are not errors;
@@ -151,6 +162,10 @@ pub async fn handle_issue_comment(d: &CommandDeps, ev: &IssueCommentEvent) -> Re
             ))
             .await?;
             Ok("extend-link".into())
+        Command::Status => {
+            let (label, text) = status_reply(d, ev).await?;
+            reply(text).await?;
+            Ok(format!("status:{label}"))
         }
         Command::Dispute { reason } => {
             let Some(b) = bounties::latest_for_issue(&d.db.pool, ev.repository.id, number).await? else {
@@ -261,5 +276,139 @@ pub async fn handle_issue_comment(d: &CommandDeps, ev: &IssueCommentEvent) -> Re
             intents::set_comment(&d.db.pool, &id, comment_id).await?;
             Ok("intent-created".into())
         }
+        Command::Topup { amount } => {
+            if ev.issue.pull_request.is_some() {
+                reply("Bounties can only be topped up on issues, not pull requests.".into()).await?;
+                return Ok("rejected:pr".into());
+            }
+            let Some(b) = bounties::find_active_for_issue(&d.db.pool, ev.repository.id, number).await? else {
+                reply("There is no open bounty on this issue to top up.".into()).await?;
+                return Ok("rejected:no-bounty".into());
+            };
+            if b.status != "OPEN" {
+                reply("This bounty is not open, so it cannot be topped up.".into()).await?;
+                return Ok("rejected:not-open".into());
+            }
+            if amount < d.tokens.min || amount > d.tokens.max {
+                reply(format!("Amount must be between {} and {}.", display(d.tokens.min, 0), display(d.tokens.max, 0))).await?;
+                return Ok("rejected:amount".into());
+            }
+            if !WRITERS.contains(&d.gh.get_permission(inst, repo, login).await?.as_str()) {
+                reply(format!("@{login} only collaborators with write access can top up a bounty.")).await?;
+                return Ok("denied".into());
+            }
+            let current: i128 = b.amount.parse().unwrap_or(0);
+            let new_total = current.saturating_add(amount);
+            if new_total > d.tokens.max {
+                reply(format!(
+                    "A {} top-up would take the bounty to {}, above the maximum of {}.",
+                    display(amount, 2),
+                    display(new_total, 2),
+                    display(d.tokens.max, 2)
+                ))
+                .await?;
+                return Ok("rejected:amount".into());
+            }
+            let remaining = d.tokens.max - new_total;
+
+            let id = random_b64url::<24>();
+            let expires_at = (d.now)() + Duration::hours(24);
+            intents::create(
+                &d.db.pool,
+                &intents::NewIntent {
+                    id: &id,
+                    repo_id: ev.repository.id,
+                    issue_number: number,
+                    requested_by: ev.comment.user.id,
+                    token: &b.token,
+                    amount,
+                    duration_days: DEFAULT_DAYS as i32,
+                    comment_id: 0,
+                    expires_at,
+                },
+            )
+            .await?;
+            let link = format!("{}/fund/{id}", d.web_url);
+            let comment_id = reply(format!(
+                "**Top-up requested: {}**. New total if funded: {}. You can still add up to {}.\n\n@{login}, [fund this top-up]({link}) (link valid 24 h).",
+                display(amount, 2),
+                display(new_total, 2),
+                display(remaining, 2)
+            ))
+            .await?;
+            intents::set_comment(&d.db.pool, &id, comment_id).await?;
+            Ok("topup-intent-created".into())
+        }
     }
+}
+
+/// `/bounty status`: the state of this issue's bounty and the next step for whoever reads it (#412).
+/// Returns a short label for logs and tests, and the reply text.
+async fn status_reply(d: &CommandDeps, ev: &IssueCommentEvent) -> Result<(&'static str, String), EngineError> {
+    let (repo_id, number) = (ev.repository.id, ev.issue.number);
+    let web = &d.web_url;
+    let issue_open = ev.issue.state == "open";
+
+    let Some(b) = bounties::latest_for_issue(&d.db.pool, repo_id, number).await? else {
+        if let Some(i) = intents::latest_open_for_issue(&d.db.pool, repo_id, number, (d.now)()).await? {
+            return Ok((
+                "awaiting-funding",
+                format!(
+                    "A bounty of **{} {}** was requested but is not funded yet. [Fund this bounty]({web}/fund/{}) to activate it (link valid until {} UTC).",
+                    display(i.amount.parse().unwrap_or(0), 2),
+                    d.tokens.symbol(&i.token),
+                    i.id,
+                    i.expires_at.format("%Y-%m-%d %H:%M"),
+                ),
+            ));
+        }
+        return Ok(if issue_open {
+            (
+                "no-bounty",
+                "There is no bounty on this issue yet. A collaborator with write access can fund one with `/bounty <amount> [USDC|XLM] [<days>d]`, e.g. `/bounty 50 USDC 14d`.".into(),
+            )
+        } else {
+            ("closed-no-bounty", "This issue is closed and has no bounty, so there is nothing to fund or claim.".into())
+        });
+    };
+
+    let amount = format!("**{} {}**", display(b.amount_i128(), 2), d.tokens.symbol(&b.token));
+    let details = format!("[Bounty details]({web}/b/{})", b.id);
+    let deadline = b.deadline.format("%Y-%m-%d %H:%M");
+    let payout = payouts::for_bounty(&d.db.pool, b.id).await?;
+
+    Ok(match (b.status(), payout.as_ref().map(|p| (p.status(), p.pr_number))) {
+        (BountyStatus::Open, Some((PayoutStatus::PendingWallet, pr))) => (
+            "missing-wallet",
+            format!(
+                "PR #{pr} won this bounty ({amount}), but its author has not linked a Stellar wallet yet. [Link a wallet]({web}/me) to receive the payout. If none is linked before {deadline} UTC, the maintainer may reclaim the funds. {details}"
+            ),
+        ),
+        (BountyStatus::Open, Some((st, pr))) => {
+            ("paying", format!("PR #{pr} won this bounty ({amount}). Payout status: {}. {details}", st.label().to_lowercase()))
+        }
+        (BountyStatus::Open, None) if issue_open => (
+            "open",
+            format!(
+                "This issue has an open bounty of {amount}, until {deadline} UTC. Open a pull request that closes this issue; when a maintainer merges it, the author is paid. {details}"
+            ),
+        ),
+        (BountyStatus::Open, None) => (
+            "open-issue-closed",
+            format!(
+                "This issue is closed but its bounty of {amount} is still funded and unpaid. Reopen the issue if work is still wanted; otherwise the maintainer can reclaim the funds after {deadline} UTC at [your bounties]({web}/me). {details}"
+            ),
+        ),
+        (BountyStatus::Disputed, _) => (
+            "disputed",
+            format!(
+                "This bounty ({amount}) is in dispute. A human will review it within {} hours; nothing can be paid or refunded until then. {details}",
+                escrow_core::DISPUTE_RESPONSE_HOURS
+            ),
+        ),
+        (st, _) => (
+            "closed",
+            format!("This bounty ({amount}) is closed: {}. There is nothing left to claim. {details}", st.label().to_lowercase()),
+        ),
+    })
 }

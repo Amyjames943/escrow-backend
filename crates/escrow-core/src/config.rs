@@ -3,10 +3,92 @@
 //! Variable names match the TypeScript API, so an existing `.env` keeps working.
 
 use regex::Regex;
-use std::{collections::HashMap, fmt, str::FromStr};
+use serde_json::{Map, Value, json};
+use std::{collections::HashMap, fmt, ops::RangeInclusive, str::FromStr};
 
 /// Duration of a worker job lease in seconds; AI request timeouts must stay below this.
 pub const JOB_LEASE_SECS: u64 = 180;
+
+/// At this limit the recommended pool is 69 connections, inside Postgres's default `max_connections` of 100.
+pub const MAX_WORKER_CONCURRENCY: usize = 32;
+pub const MAX_INDEXER_INTERVAL_SECS: u64 = 3600;
+/// Just under the Stellar RPC default history retention (120,960 ledgers, about 7 days): starting at
+/// exactly the window's edge would already be out of range by the time the request arrives.
+pub const MAX_INDEXER_LOOKBACK_LEDGERS: u32 = 120_000;
+pub const MAX_REVIEW_DEBOUNCE_SECS: u64 = 3600;
+/// How long a wallet-signed transaction stays valid. Floor leaves time to open a wallet;
+/// ceiling stops an operator setting a window that outlives a typical session.
+pub const MIN_USER_TX_VALID_SECS: u64 = 30;
+pub const MAX_USER_TX_VALID_SECS: u64 = 3600;
+
+/// Every environment variable [`Config`] reads. Reading an unlisted name panics in debug builds, and a test
+/// requires each listed name to appear in `docs/CONFIGURATION.md` and `.env.example`.
+pub const ENV_VARS: &[&str] = &[
+    "STELLAR_NETWORK",
+    "STELLAR_RPC_URL",
+    "STELLAR_NETWORK_PASSPHRASE",
+    "STELLAR_RPC_TIMEOUT_SECS",
+    "BOUNTY_CONTRACT_ID",
+    "TOKEN_USDC_CONTRACT_ID",
+    "TOKEN_XLM_CONTRACT_ID",
+    "TOKEN_MIN_AMOUNT",
+    "TOKEN_MAX_AMOUNT",
+    "MIN_DAYS",
+    "MAX_DAYS",
+    "PORT",
+    "LOG_LEVEL",
+    "LOG_FORMAT",
+    "DATABASE_URL",
+    "DB_MAX_CONNECTIONS",
+    "WORKER_CONCURRENCY",
+    "API_PUBLIC_URL",
+    "WEB_PUBLIC_URL",
+    "SESSION_SECRET",
+    "CSRF_SECRET",
+    "GITHUB_WEBHOOK_SECRET",
+    "TRUST_PROXY",
+    "TRUST_PROXY_HOPS",
+    "METRICS_TOKEN",
+    "RATE_LIMIT_STORE",
+    "GITHUB_APP_ID",
+    "GITHUB_APP_SLUG",
+    "GITHUB_APP_PRIVATE_KEY",
+    "GITHUB_CLIENT_ID",
+    "GITHUB_CLIENT_SECRET",
+    "ADMIN_GITHUB_IDS",
+    "ANTHROPIC_API_KEY",
+    "AI_MODEL",
+    "AI_TIMEOUT_SECS",
+    "AI_MAX_REVIEWS_PER_PR_PER_DAY",
+    "AI_MAX_REVIEWS_PER_REPO_PER_DAY",
+    "AI_REPO_CONTEXT",
+    "AI_PRICE_INPUT_PER_MTOK",
+    "AI_PRICE_OUTPUT_PER_MTOK",
+    "AI_DAILY_BUDGET_USD",
+    "AI_MONTHLY_BUDGET_USD",
+    "REVIEW_DEBOUNCE_SECS",
+    "EXPLORER_TX_URL_TEMPLATE",
+    "RELAYER_SECRET",
+    "RELAYER_CHANNEL_SECRETS",
+    "RELAYER_MIN_XLM_ALERT",
+    "RELAYER_CONFIRM_WAIT_SECS",
+    "USER_TX_VALID_SECS",
+    "RELAYER_SIGNER",
+    "VAULT_ADDR",
+    "VAULT_TRANSIT_KEY",
+    "VAULT_TOKEN",
+    "VAULT_ROLE_ID",
+    "VAULT_SECRET_ID",
+    "TX_INCLUSION_FEE_CAP",
+    "AI_MAX_DIFF_CHARS",
+    "AI_MAX_PR_BODY_CHARS",
+    "AI_MAX_ISSUE_CHARS",
+    "AI_MAX_CONTEXT_CHARS",
+    "ALERT_WEBHOOK_URL",
+    "INDEXER_START_LEDGER",
+    "INDEXER_INTERVAL_SECS",
+    "INDEXER_LOOKBACK_LEDGERS",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Network {
@@ -22,6 +104,34 @@ impl FromStr for Network {
             "testnet" => Ok(Self::Testnet),
             "mainnet" => Ok(Self::Mainnet),
             "local" => Ok(Self::Local),
+            _ => Err(()),
+        }
+    }
+}
+
+/// How log lines are written (`LOG_FORMAT`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LogFormat {
+    #[default]
+    Text,
+    Json,
+}
+
+impl LogFormat {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Json => "json",
+        }
+    }
+}
+
+impl FromStr for LogFormat {
+    type Err = ();
+    fn from_str(s: &str) -> Result<Self, ()> {
+        match s {
+            "text" => Ok(Self::Text),
+            "json" => Ok(Self::Json),
             _ => Err(()),
         }
     }
@@ -46,6 +156,7 @@ impl fmt::Debug for GithubAppConfig {
 #[derive(Clone)]
 pub struct Config {
     pub log_level: String,
+    pub log_format: LogFormat,
     pub port: u16,
     pub database_url: String,
     pub network: Network,
@@ -94,6 +205,9 @@ pub struct Config {
     /// terminal state before giving up with `TxOutcome::NotFound` (#113). Also used by
     /// the restore flow when archived contract state has to be re-established first.
     pub relayer_confirm_wait_secs: u64,
+    /// How long a transaction we prepare for a person's wallet stays valid (seconds).
+    /// Tunable so operators can shorten the window on mainnet (#367).
+    pub user_tx_valid_secs: u64,
     pub indexer_interval_secs: u64,
     pub indexer_lookback_ledgers: u32,
     pub review_debounce_secs: u64,
@@ -116,6 +230,16 @@ pub struct Config {
     pub vault_token: Option<String>,
     /// Configuration warnings (non-fatal but should be addressed)
     pub warnings: Vec<String>,
+    /// Optional AppRole credentials; used to mint a token when `vault_token` is absent
+    pub vault_role_id: Option<String>,
+    pub vault_secret_id: Option<String>,
+    /// Cap on the transaction inclusion fee in stroops
+    pub tx_inclusion_fee_cap: u32,
+    /// AI prompt size limits (chars), each validated against fixed min/max bounds
+    pub ai_max_diff_chars: usize,
+    pub ai_max_pr_body_chars: usize,
+    pub ai_max_issue_chars: usize,
+    pub ai_max_context_chars: usize,
 }
 
 impl fmt::Debug for Config {
@@ -154,6 +278,7 @@ struct Reader<'a> {
 
 impl<'a> Reader<'a> {
     fn raw(&self, k: &str) -> Option<&'a str> {
+        debug_assert!(ENV_VARS.contains(&k), "{k} is missing from ENV_VARS");
         self.env.get(k).map(String::as_str).map(str::trim).filter(|v| !v.is_empty())
     }
     fn required(&mut self, k: &str) -> String {
@@ -180,6 +305,15 @@ impl<'a> Reader<'a> {
             }),
         }
     }
+    /// Like [`Self::number`], but the value must fall inside `range`.
+    fn number_in<T: FromStr + PartialOrd + fmt::Display + Copy>(&mut self, k: &str, default: T, range: RangeInclusive<T>) -> T {
+        let v = self.number(k, default);
+        if range.contains(&v) {
+            return v;
+        }
+        self.errors.push(format!("{k}: must be between {} and {}", range.start(), range.end()));
+        default
+    }
     /// Like [`Self::number`], but an unset variable stays `None` instead of taking a default.
     fn optional_number<T: FromStr>(&mut self, k: &str) -> Option<T> {
         let v = self.raw(k)?;
@@ -189,6 +323,33 @@ impl<'a> Reader<'a> {
                 self.errors.push(format!("{k}: `{v}` is not a valid number"));
                 None
             }
+        }
+    }
+    /// An optional spending limit. A typo must not read as "no limit", so anything that is not a
+    /// finite, non-negative number is an error.
+    fn optional_budget(&mut self, k: &str) -> Option<f64> {
+        let v: f64 = self.optional_number(k)?;
+        // `f64::from_str` accepts `nan` and `inf`, and overflows such as `1e999` become infinite
+        if v.is_finite() && v >= 0.0 {
+            return Some(v);
+        }
+        self.errors.push(format!("{k}: must be a finite number, 0 or more"));
+        None
+    }
+    /// Two secrets with different jobs must not share a value: whoever learns one would hold both.
+    /// The values are never put in the message.
+    fn distinct(&mut self, (a, a_value): (&str, &str), (b, b_value): (&str, &str)) {
+        if !a_value.is_empty() && a_value == b_value {
+            self.errors.push(format!("{b}: must differ from {a}"));
+        }
+    }
+    fn bounded_usize(&mut self, k: &str, default: usize, min: usize, max: usize) -> usize {
+        let v: usize = self.number(k, default);
+        if v < min || v > max {
+            self.errors.push(format!("{k}: must be between {min} and {max}"));
+            default
+        } else {
+            v
         }
     }
     fn url(&mut self, k: &str, default: Option<&str>) -> String {
@@ -242,6 +403,19 @@ impl<'a> Reader<'a> {
     }
     fn warn(&mut self, msg: String) {
         self.warnings.push(msg);
+    }
+}
+
+fn mask(secret: &str) -> String {
+    format!("*** ({} chars)", secret.chars().count())
+}
+
+/// Shows a bare `scheme://host[:port]`. Providers put API keys in the userinfo, path or query, so a URL
+/// with any of those is masked whole.
+fn mask_url(url: &str) -> String {
+    match url.split_once("://") {
+        Some((_, rest)) if !rest.contains(['@', '/', '?', '#']) => url.to_string(),
+        _ => mask(url),
     }
 }
 
@@ -332,11 +506,21 @@ impl Config {
         let vault_addr = r.optional("VAULT_ADDR");
         let vault_transit_key = r.optional("VAULT_TRANSIT_KEY");
         let vault_token = r.optional("VAULT_TOKEN");
+        let vault_role_id = r.optional("VAULT_ROLE_ID");
+        let vault_secret_id = r.optional("VAULT_SECRET_ID");
         match relayer_signer.as_str() {
             "local" => {}
             "vault" => {
-                if vault_addr.is_none() || vault_transit_key.is_none() || vault_token.is_none() {
-                    r.errors.push("RELAYER_SIGNER=vault: needs VAULT_ADDR, VAULT_TRANSIT_KEY and VAULT_TOKEN".into());
+                let has_token = vault_token.is_some();
+                let has_approle = vault_role_id.is_some() && vault_secret_id.is_some();
+                if vault_addr.is_none() || vault_transit_key.is_none() || (!has_token && !has_approle) {
+                    r.errors.push(
+                        "RELAYER_SIGNER=vault: needs VAULT_ADDR, VAULT_TRANSIT_KEY and either VAULT_TOKEN or VAULT_ROLE_ID+VAULT_SECRET_ID"
+                            .into(),
+                    );
+                }
+                if vault_role_id.is_some() != vault_secret_id.is_some() {
+                    r.errors.push("VAULT_ROLE_ID/VAULT_SECRET_ID: set both or neither".into());
                 }
                 if relayer_secret.is_some() {
                     r.errors.push("RELAYER_SIGNER=vault: remove RELAYER_SECRET, the key stays in Vault".into());
@@ -358,9 +542,8 @@ impl Config {
         let admin_github_ids = r
             .matches("ADMIN_GITHUB_IDS", &digits_list, "comma-separated numeric GitHub ids")
             .map(|v| {
-                let ids: Result<Vec<i64>, _> = v.split(',')
-                    .map(|x| x.parse::<i64>().map_err(|_| format!("ADMIN_GITHUB_IDS: '{}' overflows i64", x)))
-                    .collect();
+                let ids: Result<Vec<i64>, _> =
+                    v.split(',').map(|x| x.parse::<i64>().map_err(|_| format!("ADMIN_GITHUB_IDS: '{}' overflows i64", x))).collect();
                 match ids {
                     Ok(parsed) => parsed,
                     Err(e) => {
@@ -418,6 +601,10 @@ impl Config {
             r.errors.push("RELAYER_CONFIRM_WAIT_SECS: must be between 1 and 120 (the submitted-tx validity window)".into());
         }
 
+        // #367: the wallet needs time to open and approve, but a very long window keeps a stale
+        // transaction alive. Bound the operator's choice the same way other timings are bounded.
+        let user_tx_valid_secs = r.number_in("USER_TX_VALID_SECS", 600u64, MIN_USER_TX_VALID_SECS..=MAX_USER_TX_VALID_SECS);
+
         let ai_price_input = r.number("AI_PRICE_INPUT_PER_MTOK", 3.0f64);
         let ai_price_output = r.number("AI_PRICE_OUTPUT_PER_MTOK", 15.0f64);
         if ai_price_input <= 0.0 || ai_price_output <= 0.0 {
@@ -442,7 +629,7 @@ impl Config {
 
         // Issue #204: Warn about DB_MAX_CONNECTIONS too small for worker concurrency
         let db_max_connections = r.number("DB_MAX_CONNECTIONS", 10u32);
-        let worker_concurrency = r.number("WORKER_CONCURRENCY", 4usize);
+        let worker_concurrency = r.number_in("WORKER_CONCURRENCY", 4usize, 1..=MAX_WORKER_CONCURRENCY);
 
         // Calculate recommended minimum: API (2) + indexer (1) + relayer (1) + periodic (1) + workers (concurrency * 2 for transaction + GitHub calls)
         let recommended_min_connections = 5 + (worker_concurrency * 2);
@@ -468,24 +655,51 @@ impl Config {
                     return true;
                 }
                 // module=level format
-                if let Some((_module, level)) = part.split_once('=') {
-                    LEVELS.contains(&level.trim())
-                } else {
-                    false
-                }
+                if let Some((_module, level)) = part.split_once('=') { LEVELS.contains(&level.trim()) } else { false }
             })
         };
         if !log_level.is_empty() && !is_valid_level(&log_level) {
-            r.errors.push(format!("LOG_LEVEL: '{}' is not a valid log level (use error, warn, info, debug, trace, or module=level)", log_level));
+            r.errors.push(format!(
+                "LOG_LEVEL: '{}' is not a valid log level (use error, warn, info, debug, trace, or module=level)",
+                log_level
+            ));
         }
+
+        let log_format = r.string("LOG_FORMAT", LogFormat::Text.as_str()).parse().unwrap_or_else(|()| {
+            r.errors.push("LOG_FORMAT: must be `text` or `json`".into());
+            LogFormat::default()
+        });
 
         let metrics_token = r.optional("METRICS_TOKEN");
         if network == Network::Mainnet && metrics_token.is_none() {
             r.errors.push("METRICS_TOKEN: required on mainnet (/metrics would be public)".into());
         }
 
+        let session_secret = r.secret_min("SESSION_SECRET", 32);
+        let csrf_secret = r.secret_min("CSRF_SECRET", 32);
+        r.distinct(("SESSION_SECRET", &session_secret), ("CSRF_SECRET", &csrf_secret));
+        r.distinct(("GITHUB_WEBHOOK_SECRET", &webhook_secret), ("METRICS_TOKEN", metrics_token.as_deref().unwrap_or_default()));
+
+        let ai_daily_budget_usd = r.optional_budget("AI_DAILY_BUDGET_USD");
+        let ai_monthly_budget_usd = r.optional_budget("AI_MONTHLY_BUDGET_USD");
+        if let (Some(daily), Some(monthly)) = (ai_daily_budget_usd, ai_monthly_budget_usd)
+            && monthly < daily
+        {
+            r.errors.push("AI_MONTHLY_BUDGET_USD: must not be smaller than AI_DAILY_BUDGET_USD".into());
+        }
+        let ai_max_diff_chars = r.bounded_usize("AI_MAX_DIFF_CHARS", 240_000, 10_000, 2_000_000);
+        let ai_max_pr_body_chars = r.bounded_usize("AI_MAX_PR_BODY_CHARS", 4_000, 500, 50_000);
+        let ai_max_issue_chars = r.bounded_usize("AI_MAX_ISSUE_CHARS", 8_000, 1_000, 100_000);
+        let ai_max_context_chars = r.bounded_usize("AI_MAX_CONTEXT_CHARS", 24_000, 1_000, 200_000);
+
+        let tx_inclusion_fee_cap = r.number("TX_INCLUSION_FEE_CAP", 10_000u32);
+        if tx_inclusion_fee_cap < 100 {
+            r.errors.push("TX_INCLUSION_FEE_CAP: must be at least 100 stroops".into());
+        }
+
         let cfg = Config {
             log_level,
+            log_format,
             port: r.number("PORT", 3001u16),
             database_url: r.required("DATABASE_URL"),
             network,
@@ -494,8 +708,8 @@ impl Config {
             contract_id,
             api_public_url,
             web_public_url,
-            session_secret: r.secret_min("SESSION_SECRET", 32),
-            csrf_secret: r.secret_min("CSRF_SECRET", 32),
+            session_secret,
+            csrf_secret,
             webhook_secret,
             github,
             admin_github_ids,
@@ -507,8 +721,8 @@ impl Config {
             ai_repo_context,
             ai_price_input_per_mtok: ai_price_input,
             ai_price_output_per_mtok: ai_price_output,
-            ai_daily_budget_usd: r.optional("AI_DAILY_BUDGET_USD").and_then(|v| v.parse::<f64>().ok()),
-            ai_monthly_budget_usd: r.optional("AI_MONTHLY_BUDGET_USD").and_then(|v| v.parse::<f64>().ok()),
+            ai_daily_budget_usd,
+            ai_monthly_budget_usd,
             explorer_tx_template: r.string("EXPLORER_TX_URL_TEMPLATE", default_explorer),
             relayer_secret,
             relayer_channel_secrets,
@@ -522,9 +736,10 @@ impl Config {
             max_days,
             stellar_rpc_timeout_secs,
             relayer_confirm_wait_secs,
-            indexer_interval_secs: r.number("INDEXER_INTERVAL_SECS", 5u64),
-            indexer_lookback_ledgers: r.number("INDEXER_LOOKBACK_LEDGERS", 1000u32),
-            review_debounce_secs: r.number("REVIEW_DEBOUNCE_SECS", 300u64),
+            user_tx_valid_secs,
+            indexer_interval_secs: r.number_in("INDEXER_INTERVAL_SECS", 5u64, 1..=MAX_INDEXER_INTERVAL_SECS),
+            indexer_lookback_ledgers: r.number_in("INDEXER_LOOKBACK_LEDGERS", 1000u32, 0..=MAX_INDEXER_LOOKBACK_LEDGERS),
+            review_debounce_secs: r.number_in("REVIEW_DEBOUNCE_SECS", 300u64, 0..=MAX_REVIEW_DEBOUNCE_SECS),
             trust_proxy: matches!(r.raw("TRUST_PROXY"), Some("1" | "true")),
             trust_proxy_hops: {
                 let hops = r.number("TRUST_PROXY_HOPS", 1usize);
@@ -543,8 +758,159 @@ impl Config {
             vault_transit_key,
             vault_token,
             warnings: r.warnings,
+            vault_role_id,
+            vault_secret_id,
+            tx_inclusion_fee_cap,
+            ai_max_diff_chars,
+            ai_max_pr_body_chars,
+            ai_max_issue_chars,
+            ai_max_context_chars,
         };
         if r.errors.is_empty() { Ok(cfg) } else { Err(ConfigError(r.errors)) }
+    }
+
+    /// Every field, safe to print: a secret is replaced by `***` and its length. The destructuring is
+    /// exhaustive on purpose, so a new field does not compile until someone decides how to show it.
+    pub fn redacted(&self) -> Map<String, Value> {
+        let Self {
+            log_level,
+            log_format,
+            port,
+            database_url,
+            network,
+            rpc_url,
+            network_passphrase,
+            contract_id,
+            api_public_url,
+            web_public_url,
+            session_secret,
+            csrf_secret,
+            webhook_secret,
+            github,
+            admin_github_ids,
+            anthropic_api_key,
+            ai_model,
+            ai_timeout_secs,
+            ai_max_per_pr_per_day,
+            ai_max_per_repo_per_day,
+            ai_repo_context,
+            ai_price_input_per_mtok,
+            ai_price_output_per_mtok,
+            ai_daily_budget_usd,
+            ai_monthly_budget_usd,
+            explorer_tx_template,
+            relayer_secret,
+            relayer_channel_secrets,
+            relayer_min_xlm_alert,
+            alert_webhook_url,
+            token_usdc,
+            token_xlm,
+            token_min,
+            token_max,
+            min_days,
+            max_days,
+            stellar_rpc_timeout_secs,
+            relayer_confirm_wait_secs,
+            user_tx_valid_secs,
+            indexer_interval_secs,
+            indexer_lookback_ledgers,
+            review_debounce_secs,
+            trust_proxy,
+            trust_proxy_hops,
+            metrics_token,
+            indexer_start_ledger,
+            db_max_connections,
+            worker_concurrency,
+            shared_rate_limits,
+            relayer_signer,
+            vault_addr,
+            vault_transit_key,
+            vault_token,
+            vault_role_id,
+            vault_secret_id,
+            tx_inclusion_fee_cap,
+            ai_max_diff_chars,
+            ai_max_pr_body_chars,
+            ai_max_issue_chars,
+            ai_max_context_chars,
+            warnings,
+        } = self;
+        let github = github.as_ref().map(|GithubAppConfig { app_id, slug, private_key, client_id, client_secret }| {
+            json!({
+                "app_id": app_id,
+                "slug": slug,
+                "private_key": mask(private_key),
+                "client_id": client_id,
+                "client_secret": mask(client_secret),
+            })
+        });
+        let secret = |v: &Option<String>| v.as_deref().map(mask);
+        [
+            ("log_level", json!(log_level)),
+            ("log_format", json!(log_format.as_str())),
+            ("port", json!(port)),
+            ("database_url", json!(mask(database_url))),
+            ("network", json!(format!("{network:?}").to_lowercase())),
+            ("rpc_url", json!(mask_url(rpc_url))),
+            ("network_passphrase", json!(network_passphrase)),
+            ("contract_id", json!(contract_id)),
+            ("api_public_url", json!(api_public_url)),
+            ("web_public_url", json!(web_public_url)),
+            ("session_secret", json!(mask(session_secret))),
+            ("csrf_secret", json!(mask(csrf_secret))),
+            ("webhook_secret", json!(mask(webhook_secret))),
+            ("github", json!(github)),
+            ("admin_github_ids", json!(admin_github_ids)),
+            ("anthropic_api_key", json!(secret(anthropic_api_key))),
+            ("ai_model", json!(ai_model)),
+            ("ai_timeout_secs", json!(ai_timeout_secs)),
+            ("ai_max_per_pr_per_day", json!(ai_max_per_pr_per_day)),
+            ("ai_max_per_repo_per_day", json!(ai_max_per_repo_per_day)),
+            ("ai_repo_context", json!(ai_repo_context)),
+            ("ai_price_input_per_mtok", json!(ai_price_input_per_mtok)),
+            ("ai_price_output_per_mtok", json!(ai_price_output_per_mtok)),
+            ("ai_daily_budget_usd", json!(ai_daily_budget_usd)),
+            ("ai_monthly_budget_usd", json!(ai_monthly_budget_usd)),
+            ("explorer_tx_template", json!(explorer_tx_template)),
+            ("relayer_secret", json!(secret(relayer_secret))),
+            ("relayer_channel_secrets", json!(relayer_channel_secrets.iter().map(|s| mask(s)).collect::<Vec<_>>())),
+            ("relayer_min_xlm_alert", json!(relayer_min_xlm_alert)),
+            ("alert_webhook_url", json!(secret(alert_webhook_url))),
+            ("token_usdc", json!(token_usdc)),
+            ("token_xlm", json!(token_xlm)),
+            ("token_min", json!(token_min.to_string())),
+            ("token_max", json!(token_max.to_string())),
+            ("min_days", json!(min_days)),
+            ("max_days", json!(max_days)),
+            ("stellar_rpc_timeout_secs", json!(stellar_rpc_timeout_secs)),
+            ("relayer_confirm_wait_secs", json!(relayer_confirm_wait_secs)),
+            ("user_tx_valid_secs", json!(user_tx_valid_secs)),
+            ("indexer_interval_secs", json!(indexer_interval_secs)),
+            ("indexer_lookback_ledgers", json!(indexer_lookback_ledgers)),
+            ("review_debounce_secs", json!(review_debounce_secs)),
+            ("trust_proxy", json!(trust_proxy)),
+            ("trust_proxy_hops", json!(trust_proxy_hops)),
+            ("metrics_token", json!(secret(metrics_token))),
+            ("indexer_start_ledger", json!(indexer_start_ledger)),
+            ("db_max_connections", json!(db_max_connections)),
+            ("worker_concurrency", json!(worker_concurrency)),
+            ("shared_rate_limits", json!(shared_rate_limits)),
+            ("relayer_signer", json!(relayer_signer)),
+            ("vault_addr", json!(vault_addr.as_deref().map(mask_url))),
+            ("vault_transit_key", json!(vault_transit_key)),
+            ("vault_token", json!(secret(vault_token))),
+            ("vault_role_id", json!(secret(vault_role_id))),
+            ("vault_secret_id", json!(secret(vault_secret_id))),
+            ("tx_inclusion_fee_cap", json!(tx_inclusion_fee_cap)),
+            ("ai_max_diff_chars", json!(ai_max_diff_chars)),
+            ("ai_max_pr_body_chars", json!(ai_max_pr_body_chars)),
+            ("ai_max_issue_chars", json!(ai_max_issue_chars)),
+            ("ai_max_context_chars", json!(ai_max_context_chars)),
+            ("warnings", json!(warnings)),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect()
     }
 
     /// Whether cookies should carry the `Secure` flag (true when the public API URL is https).
@@ -596,6 +962,55 @@ mod tests {
         m
     }
 
+    fn errors(extra: &[(&str, &str)]) -> Vec<String> {
+        Config::from_map(&with(extra)).map_or_else(|e| e.0, |_| vec![])
+    }
+
+    #[test]
+    fn session_and_csrf_secrets_must_differ() {
+        let same = "x".repeat(32);
+        let found = errors(&[("SESSION_SECRET", &same), ("CSRF_SECRET", &same)]);
+        assert_eq!(found, ["CSRF_SECRET: must differ from SESSION_SECRET"]);
+        // surrounding whitespace is trimmed, so it cannot be used to slip past the check
+        let padded = format!(" {same} ");
+        assert_eq!(errors(&[("SESSION_SECRET", &same), ("CSRF_SECRET", &padded)]), found);
+    }
+
+    #[test]
+    fn metrics_token_and_webhook_secret_must_differ() {
+        let found = errors(&[("METRICS_TOKEN", "whsec-1234")]);
+        assert_eq!(found, ["METRICS_TOKEN: must differ from GITHUB_WEBHOOK_SECRET"]);
+    }
+
+    #[test]
+    fn ai_budgets_reject_unparseable_negative_and_non_finite_values() {
+        for key in ["AI_DAILY_BUDGET_USD", "AI_MONTHLY_BUDGET_USD"] {
+            for bad in ["5O", "$5", "-1", "-0.01", "nan", "NaN", "inf", "-infinity", "1e999"] {
+                let found = errors(&[(key, bad)]);
+                assert!(found.len() == 1 && found[0].starts_with(key), "{key}={bad}: {found:?}");
+            }
+            assert!(errors(&[(key, "0")]).is_empty(), "{key}=0 is a valid limit");
+        }
+    }
+
+    #[test]
+    fn ai_monthly_budget_must_not_be_below_the_daily_budget() {
+        let budgets = |daily, monthly| errors(&[("AI_DAILY_BUDGET_USD", daily), ("AI_MONTHLY_BUDGET_USD", monthly)]);
+        assert_eq!(budgets("10", "9.99"), ["AI_MONTHLY_BUDGET_USD: must not be smaller than AI_DAILY_BUDGET_USD"]);
+        assert!(budgets("10", "10").is_empty());
+    }
+
+    #[test]
+    fn log_format_is_text_or_json() {
+        assert_eq!(Config::from_map(&base()).unwrap().log_format, LogFormat::Text);
+        for (value, format) in [("text", LogFormat::Text), ("json", LogFormat::Json)] {
+            assert_eq!(Config::from_map(&with(&[("LOG_FORMAT", value)])).unwrap().log_format, format);
+        }
+        for bad in ["jsno", "JSON", "pretty"] {
+            assert_eq!(errors(&[("LOG_FORMAT", bad)]), ["LOG_FORMAT: must be `text` or `json`"], "{bad}");
+        }
+    }
+
     #[test]
     fn minimal_environment_gets_sane_defaults() {
         let c = Config::from_map(&base()).unwrap();
@@ -606,6 +1021,69 @@ mod tests {
         assert!(c.github.is_none() && c.relayer_secret.is_none());
         assert_eq!((c.min_days, c.max_days), (1, 90));
         assert!(!c.secure_cookies());
+    }
+
+    #[test]
+    fn redacted_output_contains_no_secret_value() {
+        let pem = format!("-----BEGIN {0} KEY-----\nLEAKpem\n-----END {0} KEY-----", "PRIVATE");
+        let relayer = format!("S{}", "Q".repeat(55));
+        let channel = format!("S{}", "W".repeat(55));
+        let secrets = [
+            ("DATABASE_URL", "postgres://u:LEAKdb@localhost/db"),
+            ("STELLAR_RPC_URL", "https://rpc.example/v1/LEAKrpc"),
+            ("SESSION_SECRET", "LEAKsession-0123456789012345678901"),
+            ("CSRF_SECRET", "LEAKcsrf-0123456789012345678901234"),
+            ("GITHUB_WEBHOOK_SECRET", "LEAKwebhook"),
+            ("GITHUB_APP_PRIVATE_KEY", pem.as_str()),
+            ("GITHUB_CLIENT_SECRET", "LEAKclient"),
+            ("ANTHROPIC_API_KEY", "LEAKanthropic"),
+            ("RELAYER_SECRET", relayer.as_str()),
+            ("RELAYER_CHANNEL_SECRETS", channel.as_str()),
+            ("ALERT_WEBHOOK_URL", "https://hooks.example/LEAKalert"),
+            ("METRICS_TOKEN", "LEAKmetrics"),
+            ("VAULT_ADDR", "https://user:LEAKvaultaddr@vault.example"),
+            ("VAULT_TOKEN", "LEAKvault"),
+        ];
+        let mut env = with(&[("GITHUB_APP_ID", "1"), ("GITHUB_APP_SLUG", "app"), ("GITHUB_CLIENT_ID", "Iv1.abc")]);
+        env.extend(secrets.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+        let out = Value::Object(Config::from_map(&env).unwrap().redacted()).to_string();
+
+        for (name, value) in secrets {
+            // JSON escapes newlines, so compare the escaped form
+            let escaped = json!(value).to_string();
+            assert!(!out.contains(escaped.trim_matches('"')), "{name} leaked: {out}");
+        }
+        assert!(!out.contains("LEAK"), "{out}");
+        assert!(out.contains(r#""webhook_secret":"*** (11 chars)""#), "{out}");
+    }
+
+    #[test]
+    fn a_bare_rpc_origin_is_shown_and_unset_secrets_are_null() {
+        let out = Config::from_map(&base()).unwrap().redacted();
+        assert_eq!(out["rpc_url"], "https://soroban-testnet.stellar.org");
+        assert_eq!((&out["relayer_secret"], &out["github"]), (&Value::Null, &Value::Null));
+    }
+
+    fn assert_documented(file: &str, documented: impl Fn(&str) -> bool) {
+        let missing: Vec<_> = ENV_VARS.iter().filter(|name| !documented(name)).collect();
+        assert!(missing.is_empty(), "variables missing from {file}: {missing:?}");
+    }
+
+    #[test]
+    fn every_variable_is_in_configuration_md() {
+        let doc = include_str!("../../../docs/CONFIGURATION.md");
+        assert_documented("docs/CONFIGURATION.md", |name| doc.contains(&format!("`{name}`")));
+    }
+
+    #[test]
+    fn every_variable_is_in_env_example() {
+        // an assignment line, commented out or not; a mention inside prose does not count
+        let names: std::collections::HashSet<&str> = include_str!("../../../.env.example")
+            .lines()
+            .filter_map(|l| l.trim_start_matches(['#', ' ']).split_once('='))
+            .map(|(name, _)| name)
+            .collect();
+        assert_documented(".env.example", |name| names.contains(name));
     }
 
     #[test]
@@ -715,6 +1193,42 @@ mod tests {
     }
 
     #[test]
+    fn vault_accepts_a_token_or_approle_credentials() {
+        let base_vault = [("RELAYER_SIGNER", "vault"), ("VAULT_ADDR", "https://vault.internal:8200"), ("VAULT_TRANSIT_KEY", "relayer")];
+        let with_token = [("VAULT_TOKEN", "s.testtoken")];
+        assert!(Config::from_map(&with(&[base_vault.as_slice(), with_token.as_slice()].concat())).is_ok());
+        let with_approle = [("VAULT_ROLE_ID", "role"), ("VAULT_SECRET_ID", "secret")];
+        assert!(Config::from_map(&with(&[base_vault.as_slice(), with_approle.as_slice()].concat())).is_ok());
+        let half = [("VAULT_ROLE_ID", "role")];
+        let e = Config::from_map(&with(&[base_vault.as_slice(), half.as_slice()].concat())).unwrap_err().to_string();
+        assert!(e.contains("VAULT_ROLE_ID") || e.contains("VAULT_TOKEN"));
+        let only_role = [("VAULT_ROLE_ID", "role")];
+        assert!(Config::from_map(&with(&[base_vault.as_slice(), only_role.as_slice()].concat())).is_err());
+    }
+
+    #[test]
+    fn ai_size_limits_are_bounded_and_tunable() {
+        let c = Config::from_map(&base()).unwrap();
+        assert_eq!(c.ai_max_diff_chars, 240_000);
+        assert_eq!(c.ai_max_pr_body_chars, 4_000);
+        assert_eq!(c.ai_max_issue_chars, 8_000);
+        assert_eq!(c.ai_max_context_chars, 24_000);
+        let c = Config::from_map(&with(&[("AI_MAX_DIFF_CHARS", "20000"), ("AI_MAX_ISSUE_CHARS", "1500")])).unwrap();
+        assert_eq!(c.ai_max_diff_chars, 20_000);
+        assert_eq!(c.ai_max_issue_chars, 1_500);
+        assert!(Config::from_map(&with(&[("AI_MAX_DIFF_CHARS", "10")])).is_err());
+        assert!(Config::from_map(&with(&[("AI_MAX_DIFF_CHARS", "99999999")])).is_err());
+        assert!(Config::from_map(&with(&[("AI_MAX_ISSUE_CHARS", "0")])).is_err());
+    }
+
+    #[test]
+    fn tx_inclusion_fee_cap_is_bounded() {
+        assert_eq!(Config::from_map(&base()).unwrap().tx_inclusion_fee_cap, 10_000);
+        assert_eq!(Config::from_map(&with(&[("TX_INCLUSION_FEE_CAP", "500")])).unwrap().tx_inclusion_fee_cap, 500);
+        assert!(Config::from_map(&with(&[("TX_INCLUSION_FEE_CAP", "10")])).is_err());
+    }
+
+    #[test]
     fn rejects_malformed_values() {
         assert!(Config::from_map(&with(&[("BOUNTY_CONTRACT_ID", "GABC")])).is_err());
         assert!(Config::from_map(&with(&[("SESSION_SECRET", "short")])).is_err());
@@ -733,6 +1247,43 @@ mod tests {
         assert_eq!(Config::from_map(&base()).unwrap().ai_timeout_secs, 120);
         assert_eq!(Config::from_map(&with(&[("AI_TIMEOUT_SECS", "45")])).unwrap().ai_timeout_secs, 45);
         assert_eq!(Config::from_map(&with(&[("AI_TIMEOUT_SECS", "179")])).unwrap().ai_timeout_secs, 179);
+    }
+
+    #[test]
+    fn user_tx_valid_secs_defaults_to_600_and_bounds_the_window() {
+        assert_eq!(Config::from_map(&base()).unwrap().user_tx_valid_secs, 600);
+        assert_eq!(Config::from_map(&with(&[("USER_TX_VALID_SECS", "30")])).unwrap().user_tx_valid_secs, 30);
+        assert_eq!(Config::from_map(&with(&[("USER_TX_VALID_SECS", "3600")])).unwrap().user_tx_valid_secs, 3600);
+        for bad in ["0", "29", "3601", "abc"] {
+            let e = Config::from_map(&with(&[("USER_TX_VALID_SECS", bad)])).unwrap_err().to_string();
+            assert!(e.contains("USER_TX_VALID_SECS"), "USER_TX_VALID_SECS={bad}: {e}");
+        }
+    }
+
+    #[test]
+    fn bounded_settings_accept_their_limits_and_reject_beyond() {
+        for (key, min, max) in [
+            ("WORKER_CONCURRENCY", 1, MAX_WORKER_CONCURRENCY as u64),
+            ("INDEXER_INTERVAL_SECS", 1, MAX_INDEXER_INTERVAL_SECS),
+            ("INDEXER_LOOKBACK_LEDGERS", 0, u64::from(MAX_INDEXER_LOOKBACK_LEDGERS)),
+            ("REVIEW_DEBOUNCE_SECS", 0, MAX_REVIEW_DEBOUNCE_SECS),
+            ("USER_TX_VALID_SECS", MIN_USER_TX_VALID_SECS, MAX_USER_TX_VALID_SECS),
+        ] {
+            for ok in [min, max] {
+                assert!(Config::from_map(&with(&[(key, &ok.to_string())])).is_ok(), "{key}={ok}");
+            }
+            let too_low = min.checked_sub(1).map(|v| v.to_string());
+            for bad in too_low.into_iter().chain([(max + 1).to_string(), u64::MAX.to_string()]) {
+                let e = Config::from_map(&with(&[(key, &bad)])).unwrap_err().to_string();
+                assert!(e.contains(key), "{key}={bad}: {e}");
+            }
+        }
+    }
+
+    #[test]
+    fn concurrency_above_the_pool_warns() {
+        let c = Config::from_map(&with(&[("DB_MAX_CONNECTIONS", "4"), ("WORKER_CONCURRENCY", "8")])).unwrap();
+        assert!(c.warnings.iter().any(|w| w.contains("DB_MAX_CONNECTIONS: 4")), "{:?}", c.warnings);
     }
 
     #[test]
@@ -786,7 +1337,7 @@ mod tests {
     fn webhook_secret_below_32_chars_produces_warning() {
         let c = Config::from_map(&with(&[
             ("GITHUB_WEBHOOK_SECRET", "short123"),
-            ("DB_MAX_CONNECTIONS", "20"),  // Set high enough to avoid DB warning
+            ("DB_MAX_CONNECTIONS", "20"), // Set high enough to avoid DB warning
         ]))
         .unwrap();
         assert_eq!(c.webhook_secret, "short123");

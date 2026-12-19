@@ -281,17 +281,13 @@ pub async fn reconcile_payout(
     }
     // reconcile is the counterpart to /retry: /retry refuses rows that have a hash and sends
     // them here; this route refuses rows that do not have one and sends them back to /retry.
-    let tx_hash = p
-        .tx_hash
-        .clone()
-        .ok_or_else(|| ApiError::conflict("no_tx_hash", "payout has no transaction; use /retry to re-queue it"))?;
+    let tx_hash =
+        p.tx_hash.clone().ok_or_else(|| ApiError::conflict("no_tx_hash", "payout has no transaction; use /retry to re-queue it"))?;
     let bounty_u64 = u64::try_from(p.bounty_id).map_err(|_| ApiError::conflict("bad_bounty_id", "bounty id out of range"))?;
     let chain = s.chain.get_bounty(bounty_u64).await?;
     let chain_status = chain.status.to_string();
 
-    let outcome: &'static str = if chain.status == BountyStatus::Released
-        && chain.winner.as_deref() == p.winner_address.as_deref()
-    {
+    let outcome: &'static str = if chain.status == BountyStatus::Released && chain.winner.as_deref() == p.winner_address.as_deref() {
         // The release did land; just missed the confirmation. Record it and be done.
         payouts::mark_confirmed(&s.db.pool, &p.id, Some(&tx_hash)).await?;
         "confirmed"
@@ -416,14 +412,7 @@ pub async fn list_audit(
     let next_cursor = if more { rows.last().map(|r| r.id.clone()) } else { None };
     let items = rows
         .into_iter()
-        .map(|r| AuditRow {
-            id: r.id,
-            actor: r.actor,
-            action: r.action,
-            target: r.target,
-            data: r.data,
-            created_at: r.created_at,
-        })
+        .map(|r| AuditRow { id: r.id, actor: r.actor, action: r.action, target: r.target, data: r.data, created_at: r.created_at })
         .collect();
     Ok(Json(AuditPage { items, next_cursor }))
 }

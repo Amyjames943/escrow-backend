@@ -63,6 +63,25 @@ pub async fn find_unused_match<'e>(
     .await
 }
 
+/// The newest funding link for an issue that is neither used nor expired: a bounty asked for but not yet funded.
+pub async fn latest_open_for_issue<'e>(
+    ex: impl PgExecutor<'e>,
+    repo_id: i64,
+    issue_number: i32,
+    now: DateTime<Utc>,
+) -> Result<Option<FundingIntent>, sqlx::Error> {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {INTENT_COLS} FROM funding_intents
+         WHERE repo_id = $1 AND issue_number = $2 AND used_at IS NULL AND expires_at > $3
+         ORDER BY created_at DESC LIMIT 1"
+    )))
+    .bind(repo_id)
+    .bind(issue_number)
+    .bind(now)
+    .fetch_optional(ex)
+    .await
+}
+
 pub async fn mark_used<'e>(ex: impl PgExecutor<'e>, id: &str, at: DateTime<Utc>) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE funding_intents SET used_at = $2 WHERE id = $1").bind(id).bind(at).execute(ex).await.map(|_| ())
 }

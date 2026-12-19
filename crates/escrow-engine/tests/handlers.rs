@@ -2,7 +2,7 @@ mod common;
 
 use chrono::{Duration, Utc};
 use common::*;
-use escrow_core::BountyStatus;
+use escrow_core::{BountyStatus, PayoutStatus};
 use escrow_db::{MIGRATOR, audit, bounties, disputes, github, intents, payouts, prs, users};
 use escrow_engine::{EngineError, dispatch::dispatch_webhook, pulls::recover_missed_merges};
 use escrow_github::GithubError;
@@ -147,7 +147,12 @@ async fn help_and_usage_errors_reply_with_the_command_list(pool: PgPool) {
     assert_eq!(run(&w, "issue_comment", &say("/bounty help", "stranger")).await.unwrap(), "help");
     assert_eq!(run(&w, "issue_comment", &say("/bounty fifty", "stranger")).await.unwrap(), "error");
     let b = w.gh.bodies();
-    assert!(b[0].contains("SkillEscrow commands") && b[0].contains("/bounty review") && b[1].contains("Invalid amount \"fifty\"") && b[1].contains("SkillEscrow commands"));
+    assert!(
+        b[0].contains("SkillEscrow commands")
+            && b[0].contains("/bounty review")
+            && b[1].contains("Invalid amount \"fifty\"")
+            && b[1].contains("SkillEscrow commands")
+    );
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]
@@ -183,7 +188,80 @@ async fn disputes_come_only_from_the_maintainer_or_a_linked_pr_author(pool: PgPo
         (900, "it was reviewed unfairly", "requested")
     );
     assert!(audit::exists(&pool, "dispute.requested", "bounty:4").await.unwrap());
-    assert!(w.gh.bodies().last().unwrap().contains(&format!("A human will review this within {} hours", escrow_core::DISPUTE_RESPONSE_HOURS)));
+    assert!(
+        w.gh.bodies().last().unwrap().contains(&format!("A human will review this within {} hours", escrow_core::DISPUTE_RESPONSE_HOURS))
+    );
+}
+
+// ---------------- /bounty status (#412) ----------------
+
+async fn status(w: &World, issue_state: &str) -> (String, String) {
+    let ev = comment_event("/bounty status", 777, "eve", "User", 3, issue_state, false);
+    let label = run(w, "issue_comment", &ev).await.unwrap();
+    (label, w.gh.bodies().pop().unwrap())
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn status_explains_the_next_step_for_issues_without_a_bounty(pool: PgPool) {
+    let w = world(pool.clone()).await;
+
+    let (label, body) = status(&w, "open").await;
+    assert_eq!(label, "status:no-bounty");
+    assert!(body.contains("no bounty on this issue yet") && body.contains("`/bounty 50 USDC 14d`"), "{body}");
+
+    let (label, body) = status(&w, "closed").await;
+    assert_eq!(label, "status:closed-no-bounty");
+    assert!(body.contains("closed and has no bounty"), "{body}");
+
+    // a requested but unfunded bounty links to its funding page
+    assert_eq!(run(&w, "issue_comment", &say("/bounty 50 XLM 14d", "alice")).await.unwrap(), "intent-created");
+    let (label, body) = status(&w, "open").await;
+    assert_eq!(label, "status:awaiting-funding");
+    let id = intents::latest_open_for_issue(&pool, seed::REPO_ID, 3, Utc::now()).await.unwrap().unwrap().id;
+    assert!(body.contains("**50.00 XLM**") && body.contains(&format!("(https://app.example/fund/{id})")), "{body}");
+
+    // an expired link no longer counts
+    sqlx::query("UPDATE funding_intents SET expires_at = now() - interval '1 minute'").execute(&pool).await.unwrap();
+    assert_eq!(status(&w, "open").await.0, "status:no-bounty");
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn status_explains_each_state_of_a_funded_bounty(pool: PgPool) {
+    let w = world(pool.clone()).await;
+    seed::bounty(&w.db, &seed::B::new(4, 3)).await;
+    let details = "(https://app.example/b/4)";
+
+    let (label, body) = status(&w, "open").await;
+    assert_eq!(label, "status:open");
+    assert!(body.contains("open bounty of **5.00 CTOKEN**") && body.contains("Open a pull request") && body.contains(details), "{body}");
+
+    let (label, body) = status(&w, "closed").await;
+    assert_eq!(label, "status:open-issue-closed");
+    assert!(body.contains("still funded and unpaid") && body.contains("(https://app.example/me)"), "{body}");
+
+    let p = payouts::create_pending(&pool, 4, 7, 900).await.unwrap().unwrap();
+    let (label, body) = status(&w, "closed").await;
+    assert_eq!(label, "status:missing-wallet");
+    assert!(body.contains("PR #7 won") && body.contains("[Link a wallet](https://app.example/me)") && body.contains(details), "{body}");
+
+    payouts::release_from_pending(&pool, &p.id, PayoutStatus::Queued, "GWIN").await.unwrap();
+    let (label, body) = status(&w, "closed").await;
+    assert_eq!(label, "status:paying");
+    assert!(body.contains("Payout status: queued"), "{body}");
+
+    sqlx::query("UPDATE bounties SET status = 'DISPUTED' WHERE id = 4").execute(&pool).await.unwrap();
+    let (label, body) = status(&w, "open").await;
+    assert_eq!(label, "status:disputed");
+    assert!(body.contains("in dispute") && body.contains(details), "{body}");
+
+    for (st, word) in
+        [(BountyStatus::Released, "paid out"), (BountyStatus::Refunded, "refunded"), (BountyStatus::Resolved, "dispute resolved")]
+    {
+        sqlx::query("UPDATE bounties SET status = $1 WHERE id = 4").bind(st.as_str()).execute(&pool).await.unwrap();
+        let (label, body) = status(&w, "closed").await;
+        assert_eq!(label, "status:closed", "{st}");
+        assert!(body.contains(&format!("is closed: {word}")) && body.contains(details), "{body}");
+    }
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]

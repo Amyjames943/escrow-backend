@@ -5,6 +5,7 @@
 //!   escrowd worker   indexer, relayer, job queue, reminders, alerts
 //!   escrowd all      both in one process (the simple single-host deployment)
 //!   escrowd doctor   check configuration and every dependency, with fixes
+//!   escrowd config   print the effective configuration, secrets redacted
 //!   escrowd migrate  apply database migrations
 //!   escrowd reindex  rebuild state from the chain
 //!   escrowd eval     score the AI reviewer against known cases (needs ANTHROPIC_API_KEY)
@@ -15,7 +16,7 @@ mod runtime;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use escrow_core::config::Config;
+use escrow_core::config::{Config, LogFormat};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Parser)]
@@ -41,6 +42,12 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Print the effective configuration with secrets redacted
+    Config {
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Reconcile GitHub App installations and repositories now
     SyncInstallations,
     /// Re-read contract events from a ledger and apply them (safe to repeat)
@@ -62,7 +69,11 @@ enum Cmd {
         json: bool,
     },
     /// Score the AI reviewer against the built-in cases
-    Eval,
+    Eval {
+        /// Output format: text, json, or junit
+        #[arg(long, default_value = "text", value_parser = ["text", "json", "junit"])]
+        format: String,
+    },
     /// Verify the audit log hash chain
     AuditVerify {
         /// first sequence number to verify (1 for the whole table)
@@ -73,11 +84,11 @@ enum Cmd {
     Healthcheck,
 }
 
-fn init_logging(to_stderr: bool) {
+fn init_logging(format: LogFormat, to_stderr: bool) {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .or_else(|_| tracing_subscriber::EnvFilter::try_new(std::env::var("LOG_LEVEL").unwrap_or_else(|_| "info".into())))
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    let json_logs = std::env::var("LOG_FORMAT").is_ok_and(|f| f == "json");
+    let json_logs = format == LogFormat::Json;
     if to_stderr {
         let b = tracing_subscriber::fmt().with_env_filter(filter).with_target(false).with_writer(std::io::stderr);
         if json_logs { b.json().init() } else { b.init() }
@@ -112,9 +123,9 @@ async fn main() -> Result<()> {
     if matches!(cli.cmd, Cmd::Healthcheck) {
         return healthcheck();
     }
-    init_logging(matches!(cli.cmd, Cmd::Doctor { json: true }));
     // fail fast with every problem listed, before touching the network
     let cfg = Config::from_env().map_err(|e| anyhow::anyhow!("{e}"))?;
+    init_logging(cfg.log_format, matches!(cli.cmd, Cmd::Doctor { json: true } | Cmd::Config { json: true }));
 
     // Log configuration warnings at startup
     for warning in &cfg.warnings {
@@ -124,6 +135,7 @@ async fn main() -> Result<()> {
     match cli.cmd {
         Cmd::Healthcheck => unreachable!("handled before the configuration is loaded"),
         Cmd::Doctor { json } => doctor::run(cfg, json).await,
+        Cmd::Config { json } => print_config(&cfg, json),
         Cmd::Migrate => {
             runtime::connect(cfg, true).await?;
             println!("migrations applied");
@@ -137,7 +149,7 @@ async fn main() -> Result<()> {
         }
         Cmd::Reindex { from_ledger } => run::reindex(runtime::connect(cfg, auto_migrate()).await?, from_ledger).await,
         Cmd::Reconcile { dry_run, apply, json } => run::reconcile(runtime::connect(cfg, auto_migrate()).await?, dry_run, apply, json).await,
-        Cmd::Eval => run::eval(&cfg).await,
+        Cmd::Eval { format } => run::eval(&cfg, &format).await,
         Cmd::AuditVerify { from_seq } => {
             let rt = runtime::connect(cfg, auto_migrate()).await?;
             match escrow_db::audit::verify(&rt.db.pool, from_seq).await {
@@ -167,6 +179,18 @@ async fn main() -> Result<()> {
             }
         }
     }
+}
+
+fn print_config(cfg: &Config, json: bool) -> Result<()> {
+    let fields = cfg.redacted();
+    if json {
+        println!("{}", serde_json::to_string_pretty(&fields)?);
+    } else {
+        for (name, value) in &fields {
+            println!("{name} = {value}");
+        }
+    }
+    Ok(())
 }
 
 /// A dependency-free HTTP probe: the runtime image has no curl. Reads PORT from the environment like the server does.

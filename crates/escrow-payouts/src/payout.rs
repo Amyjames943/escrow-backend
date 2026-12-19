@@ -74,8 +74,7 @@ pub(crate) async fn audit_payout_transition(
         "error": error,
     });
     if let Err(e) =
-        audit::log(&d.db.pool, "payout", &format!("payout.{}", to_status.to_ascii_lowercase()), &format!("payout:{payout_id}"), &data)
-            .await
+        audit::log(&d.db.pool, "payout", &format!("payout.{}", to_status.to_ascii_lowercase()), &format!("payout:{payout_id}"), &data).await
     {
         tracing::warn!(payout = %payout_id, error = %e, "payout transition audit write failed (best effort)");
     }
@@ -87,13 +86,18 @@ pub(crate) async fn audit_payout_transition(
 /// `payouts::claim_failure_notice` guarantees exactly one claim across concurrent callers.
 const FAILURE_COMMENT: &str =
     "This payout could not be completed and has been flagged for operator attention. No action is needed from you.";
+const MAINTAINER_WINNER_COMMENT: &str = "No payout will be made because the linked wallet matches the bounty maintainer's wallet.";
 
-async fn notify_once_on_fail(d: &PayoutDeps, payout_id: &str, bounty: i64, pr: i32) {
+async fn notify_once_on_fail_with(d: &PayoutDeps, payout_id: &str, bounty: i64, pr: i32, msg: &str) {
     match payouts::claim_failure_notice(&d.db.pool, payout_id).await {
-        Ok(true) => say(d, bounty, pr, FAILURE_COMMENT).await,
+        Ok(true) => say(d, bounty, pr, msg).await,
         Ok(false) => {}
         Err(e) => tracing::warn!(payout = %payout_id, error = %e, "claim_failure_notice failed (best effort)"),
     }
+}
+
+async fn notify_once_on_fail(d: &PayoutDeps, payout_id: &str, bounty: i64, pr: i32) {
+    notify_once_on_fail_with(d, payout_id, bounty, pr, FAILURE_COMMENT).await;
 }
 
 /// A linked PR was merged. First merge wins: one payout per bounty. Re-reads the bounty from the chain first.
@@ -129,7 +133,7 @@ pub async fn advance(d: &PayoutDeps, bounty_id: i64) -> Result<Advance, PayoutEr
     if wallet == chain.maintainer {
         payouts::mark_failed(&d.db.pool, &p.id, "winner is the maintainer", false).await?;
         audit_payout_transition(d, &p.id, &p.status, "FAILED", None, Some("winner is the maintainer")).await;
-        notify_once_on_fail(d, &p.id, bounty_id, p.pr_number).await;
+        notify_once_on_fail_with(d, &p.id, bounty_id, p.pr_number, MAINTAINER_WINNER_COMMENT).await;
         return Ok(Advance::Failed);
     }
     let next = if chain.relayer_allowed { PayoutStatus::Queued } else { PayoutStatus::AwaitingMaintainer };
@@ -145,13 +149,41 @@ pub async fn advance(d: &PayoutDeps, bounty_id: i64) -> Result<Advance, PayoutEr
     Ok(Advance::Queued)
 }
 
-/// A wallet was linked: continue every payout that was waiting for it. Returns how many were waiting.
+async fn advance_independently(d: &PayoutDeps, pending: &[escrow_db::Payout]) -> usize {
+    let mut advanced = 0;
+    let mut errors: Vec<(i64, PayoutError)> = Vec::new();
+    for p in pending {
+        match advance(d, p.bounty_id).await {
+            Ok(_) => advanced += 1,
+            Err(e) => {
+                tracing::warn!(bounty = p.bounty_id, payout = %p.id, error = %e, "could not advance pending payout");
+                errors.push((p.bounty_id, e));
+            }
+        }
+    }
+    if !errors.is_empty() {
+        tracing::error!(
+            failed = errors.len(),
+            total = pending.len(),
+            bounties = ?errors.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            "some pending-wallet payouts failed to advance and will be retried on the next sweep"
+        );
+    }
+    advanced
+}
+
+/// A wallet was linked: continue every payout that was waiting for it.
+/// Advances each payout independently and returns how many succeeded.
 pub async fn on_wallet_linked(d: &PayoutDeps, github_id: i64) -> Result<usize, PayoutError> {
     let pending = payouts::pending_for_winner(&d.db.pool, github_id).await?;
-    for p in &pending {
-        advance(d, p.bounty_id).await?;
-    }
-    Ok(pending.len())
+    Ok(advance_independently(d, &pending).await)
+}
+
+/// Periodic sweep: advances `PENDING_WALLET` payouts whose winner already has a wallet linked
+/// (for example after a transient chain error prevented `on_wallet_linked` from advancing them).
+pub async fn sweep_pending_wallets(d: &PayoutDeps) -> Result<usize, PayoutError> {
+    let pending = payouts::pending_with_wallet(&d.db.pool, 100).await?;
+    Ok(advance_independently(d, &pending).await)
 }
 
 /// One relayer attempt for a bounty. `Err(Transient)` asks the caller to back off and retry;
@@ -241,7 +273,15 @@ async fn settle(
             }
             if chain.status == BountyStatus::Open {
                 payouts::requeue(pool, &p.id).await?;
-                audit_payout_transition(d, &p.id, &p.status, "QUEUED", p.tx_hash.as_deref(), Some("submitted transaction expired; resubmitting")).await;
+                audit_payout_transition(
+                    d,
+                    &p.id,
+                    &p.status,
+                    "QUEUED",
+                    p.tx_hash.as_deref(),
+                    Some("submitted transaction expired; resubmitting"),
+                )
+                .await;
                 return Err(PayoutError::Transient("submitted transaction expired; resubmitting".into()));
             }
             let why = format!("bounty became {} while waiting", chain.status);

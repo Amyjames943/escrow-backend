@@ -100,7 +100,9 @@ pub async fn connect(cfg: Config, migrate: bool) -> Result<Runtime> {
     let chain = SorobanChain::new(
         &ChainSettings::new(&cfg.rpc_url, &cfg.network_passphrase, &cfg.contract_id)
             // #112: operator-tuned RPC timeout. Validated as >= 1 in Config::from_map.
-            .with_timeout(Duration::from_secs(cfg.stellar_rpc_timeout_secs)),
+            .with_timeout(Duration::from_secs(cfg.stellar_rpc_timeout_secs))
+            // #367: operator-tuned wallet signing window. Bounds checked in Config::from_map.
+            .with_user_tx_valid_secs(cfg.user_tx_valid_secs),
     )
     .context("invalid chain settings")?;
     let (gh, github_configured): (Arc<dyn GithubApi>, bool) = match &cfg.github {
@@ -147,6 +149,7 @@ impl Runtime {
             web_url: self.cfg.web_public_url.clone(),
             tokens: self.tokens(),
             explorer_template: self.cfg.explorer_tx_template.clone(),
+            refund_grace: Chrono::hours(72),
         }
     }
 

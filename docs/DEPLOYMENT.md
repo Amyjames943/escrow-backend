@@ -57,6 +57,21 @@ RELAYER_SECRET=…                                                # testnet only
 ```
 `DATABASE_URL` is set by compose for the `app` service; you don't need it in `.env`.
 
+### Vault-backed relayer signatures
+
+On mainnet (or whenever you prefer the key to stay in HashiCorp Vault), set `RELAYER_SIGNER=vault` and:
+
+```bash
+VAULT_ADDR=https://vault.internal:8200
+VAULT_TRANSIT_KEY=relayer
+VAULT_TOKEN=s.…            # or AppRole instead:
+VAULT_ROLE_ID=…
+VAULT_SECRET_ID=…
+TX_INCLUSION_FEE_CAP=10000 # stroops; cap on the inclusion fee bid
+```
+
+The Vault token is renewed automatically before it expires via `auth/token/renew-self`. A failed renewal is logged as an alert (`vault token renewal failed`); fix the token or AppRole credentials and restart the worker if signatures start failing. When `VAULT_ROLE_ID`/`VAULT_SECRET_ID` are set, the signer can also mint a fresh token with `auth/approle/login`.
+
 **5. Start it.**
 ```bash
 docker compose up -d --build
@@ -87,6 +102,28 @@ The same `docker compose` flow works on any Linux host with Docker (a small VPS 
 
 If you scale the API (`escrowd serve` ×N) that is fine: sessions, deliveries and jobs live in Postgres. Run **one** worker that holds `RELAYER_SECRET` (the relayer assumes a single signing account); additional workers without the secret can still process the job queue.
 
+## PostgreSQL requirements and sizing
+
+**Version.** PostgreSQL **15 or newer**. CI and `docker-compose.yml` run 18, and the test suite also passes on 16. The schema needs nothing newer than 11, but 14 and older are past community end of life. Managed Postgres (RDS, Cloud SQL, Neon, Supabase and similar) works.
+
+**Extensions.** None. The migrations in `crates/escrow-db/migrations` use only built-in features: B-tree indexes, `CHECK` constraints, `jsonb`, `ON CONFLICT`, `LISTEN/NOTIFY` and advisory locks. There are no trigram (`pg_trgm`), `uuid-ossp`, `pgcrypto` or other `CREATE EXTENSION` statements. `SELECT extname FROM pg_extension` on a migrated database lists only `plpgsql`.
+
+**Privileges.** `escrowd` runs migrations on startup, so the role in `DATABASE_URL` must own the database, or hold `CREATE` on it and on the `public` schema. It does not need `CREATE EXTENSION`, superuser or `CREATEDB`. Only the test suite needs `CREATEDB`, because `#[sqlx::test]` creates a throwaway database per test.
+
+**Connection pooling.** The indexer and the relayer elect a leader with *session* advisory locks, and idle workers wake on `LISTEN`. Connect directly, or through a pooler in **session** mode. With PgBouncer in transaction mode, leader election is unreliable and jobs wait for the 500 ms poll.
+
+**Pool size (`DB_MAX_CONNECTIONS`, per process).** `doctor` warns below `5 + 2 × WORKER_CONCURRENCY`. Starting points:
+
+| Process | Holds | Start with |
+|---|---|---|
+| `escrowd serve` (each replica) | request handlers only | `10` (default) |
+| `escrowd worker`, `WORKER_CONCURRENCY=4` | 2 per job worker, indexer and relayer leader locks (1 each, held), periodic tasks | `13`, plus 1 `LISTEN` connection outside the pool |
+| `escrowd all`, `WORKER_CONCURRENCY=4` | both of the above | `16`, plus 1 `LISTEN` connection |
+
+The server's `max_connections` (default 100) must cover the sum across processes, plus room for migrations and your own `psql`. For example, 3 × `serve` at 10 plus one `worker` at 13+1 needs 44.
+
+**Size.** Data grows slowly. Rows are written per bounty, PR, webhook delivery and job, and finished jobs are purged by the worker's housekeeping. A 1 vCPU / 1 GB instance with 10 GB of storage is plenty to start. The compose file caps Postgres at 512 MB of RAM.
+
 ## Resource limits and log rotation
 
 `docker-compose.yml` sets both log rotation and memory limits on every service so a small single-host VM cannot fill its disk or let a runaway container OOM-kill Postgres:
@@ -113,6 +150,53 @@ services:
 ```
 
 Apply changes with `docker compose up -d`.
+
+## Load testing
+
+`scripts/loadtest/` measures how many requests per second the public read endpoints sustain:
+`GET /bounties` (list, with a mix of sorts and filters) and `GET /bounties/{id}` (detail), split
+60/40 the way the web app browses and then polls a bounty.
+
+**Target:** p95 under **200 ms** for list and under **100 ms** for detail, with under 1% errors and no
+dropped requests. The script's k6 thresholds enforce it, so a run that misses it exits non-zero.
+
+```bash
+# 1. A throwaway database, migrated and seeded (the seed refuses a database that already has bounties)
+DATABASE_URL=postgres://.../loadtest escrowd migrate
+psql postgres://.../loadtest -v ON_ERROR_STOP=1 -f scripts/loadtest/seed.sql
+
+# 2. The API on that database. TRUST_PROXY=1 lets the script's random X-Forwarded-For spread requests
+#    over many addresses; without it the per-address limit (300/min) answers 429 almost at once.
+DATABASE_URL=postgres://.../loadtest TRUST_PROXY=1 PORT=3901 LOG_LEVEL=warn escrowd serve
+
+# 3. The load (RATE in requests per second, DURATION, BASE_URL)
+k6 run -e BASE_URL=http://localhost:3901 -e RATE=100 -e DURATION=60s scripts/loadtest/public-read.js
+```
+
+The seed is 20 repositories, 10 000 bounties (70% open), 20 000 linked PRs each with an AI review, and
+1 000 confirmed payouts.
+
+### Reference results
+
+Machine: a 2016 laptop, Intel Core i5-6300U (2 cores / 4 threads, 2.4 GHz), 8 GB RAM. The release
+build of `escrowd serve`, PostgreSQL 18 (Docker, default settings) and k6 all ran on that one machine,
+alongside a desktop session, so they competed for the same CPU. Default `DB_MAX_CONNECTIONS=10` unless
+noted. 30 s runs (60 s for the 200 rps row), commit `b629db5`, December 2026.
+
+| Offered rate | Served | List p95 | Detail p95 | Errors | Dropped | Meets target |
+|---|---|---|---|---|---|---|
+| 50 rps | 50 rps | 105 ms | 74 ms | 0% | 0 | yes |
+| 100 rps | 100 rps | 80 ms | 84 ms | 0% | 0 | **yes** |
+| 125 rps | 120 rps | 355 ms | 913 ms | 0% | 63 | no |
+| 150 rps, `DB_MAX_CONNECTIONS=20` | 148 rps | 316 ms | 778 ms | 0% | 63 | no |
+| 200 rps | 172 rps | 1.22 s | 4.85 s | 0% | 1 403 | no |
+
+With no load, a single detail request takes about 25 ms and a list request about 45 ms. **About 100 rps
+is the baseline** for a small instance. Past that, requests queue: a detail is about six sequential
+queries, so the connection pool and the CPU saturate first, and latency climbs while the error rate
+stays at zero. A larger pool alone helps little when Postgres shares the CPU. Give Postgres its own
+cores, or add `escrowd serve` replicas (see "Any other server"), before raising `DB_MAX_CONNECTIONS`.
+Rerun the script on your own hardware before trusting these numbers for capacity planning.
 
 ## Without Docker
 

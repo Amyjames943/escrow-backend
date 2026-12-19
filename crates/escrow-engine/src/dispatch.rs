@@ -9,6 +9,7 @@ use crate::{
 use escrow_core::criteria::parse_criteria;
 use escrow_db::{Db, audit, bounties, github};
 use escrow_github::payloads::{InstallationEvent, IssueCommentEvent, IssuesEvent, PullRequestEvent, RepositoryEvent};
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 #[derive(Clone)]
@@ -24,14 +25,8 @@ pub struct DispatchDeps {
 ///
 /// Keep this in sync with the arms of `dispatch_webhook`; the `receive`
 /// handler consults it to decide what to enqueue.
-pub const HANDLED_WEBHOOK_EVENTS: &[&str] = &[
-    "installation",
-    "installation_repositories",
-    "repository",
-    "issue_comment",
-    "pull_request",
-    "issues",
-];
+pub const HANDLED_WEBHOOK_EVENTS: &[&str] =
+    &["installation", "installation_repositories", "repository", "issue_comment", "pull_request", "issues"];
 
 /// Returns `true` when the engine has a handler for `event`. The webhook
 /// receiver uses this as the queue filter.
@@ -39,8 +34,18 @@ pub fn is_handled_webhook_event(event: &str) -> bool {
     HANDLED_WEBHOOK_EVENTS.contains(&event)
 }
 
-fn parse<T: serde::de::DeserializeOwned>(payload: &Value, what: &str) -> Result<T, EngineError> {
-    serde_json::from_value(payload.clone()).map_err(|e| EngineError::Payload(format!("{what}: {e}")))
+fn parse<T: DeserializeOwned>(payload: &Value, what: &str) -> Result<T, EngineError> {
+    T::deserialize(payload).map_err(|e| EngineError::Payload(format!("{what}: {e}")))
+}
+
+fn installation_account(p: &InstallationEvent) -> Result<(&str, &str), EngineError> {
+    let Some(account) = p.installation.account.as_ref() else {
+        return Err(EngineError::Payload("installation: missing account".into()));
+    };
+    if account.login.is_empty() || account.kind.is_empty() {
+        return Err(EngineError::Payload("installation: incomplete account".into()));
+    }
+    Ok((account.login.as_str(), account.kind.as_str()))
 }
 
 pub async fn dispatch_webhook(d: &DispatchDeps, event: &str, payload: &Value) -> Result<String, EngineError> {
@@ -49,7 +54,7 @@ pub async fn dispatch_webhook(d: &DispatchDeps, event: &str, payload: &Value) ->
         "installation" => {
             let p: InstallationEvent = parse(payload, "installation")?;
             let id = p.installation.id;
-            let (login, kind) = p.installation.account.as_ref().map_or(("", ""), |a| (a.login.as_str(), a.kind.as_str()));
+            let (login, kind) = installation_account(&p)?;
             match p.action.as_str() {
                 "created" | "unsuspend" | "new_permissions_accepted" => {
                     github::upsert_installation(pool, id, login, kind, None).await?;
@@ -65,7 +70,7 @@ pub async fn dispatch_webhook(d: &DispatchDeps, event: &str, payload: &Value) ->
         }
         "installation_repositories" => {
             let p: InstallationEvent = parse(payload, "installation_repositories")?;
-            let (login, kind) = p.installation.account.as_ref().map_or(("", ""), |a| (a.login.as_str(), a.kind.as_str()));
+            let (login, kind) = installation_account(&p)?;
             github::ensure_installation(pool, p.installation.id, login, kind).await?;
             for r in &p.repositories_added {
                 github::upsert_repo(pool, r.id, p.installation.id, &r.full_name, r.private).await?;

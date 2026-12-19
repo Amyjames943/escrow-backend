@@ -47,6 +47,27 @@ pub const MAX_PROMPT_CHARS: usize = 60_000 * 4 + 40_000;
 pub const MAX_CONTEXT_FILES: usize = 8;
 const CONTEXT_SMALL_HUNK_LINES: u32 = 200;
 
+/// Size limits for the prompt sections. Defaults match the historical constants; deployments can
+/// tune them via `AI_MAX_*` env vars (see [`escrow_core::config`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SizeLimits {
+    pub max_diff_chars: usize,
+    pub max_pr_body_chars: usize,
+    pub max_issue_chars: usize,
+    pub max_context_chars: usize,
+}
+
+impl Default for SizeLimits {
+    fn default() -> Self {
+        Self {
+            max_diff_chars: MAX_DIFF_CHARS,
+            max_pr_body_chars: MAX_PR_BODY_CHARS,
+            max_issue_chars: MAX_ISSUE_CHARS,
+            max_context_chars: MAX_CONTEXT_CHARS,
+        }
+    }
+}
+
 /// A repository path that is safe to request: relative, no empty, `.` or `..` segments.
 pub fn safe_path(p: &str) -> bool {
     !p.is_empty()
@@ -117,7 +138,7 @@ pub const MAX_PR_BODY_CHARS: usize = 4_000;
 pub const MAX_DIFF_CHARS: usize = 60_000 * 4;
 
 fn clip(s: &str, n: usize) -> String {
-    if s.chars().count() > n { format!("{}\n[truncated]", s.chars().take(n).collect::<String>()) } else { s.to_string() }
+    if s.chars().count() > n { format!("{}\n[truncated at {n} chars]", s.chars().take(n).collect::<String>()) } else { s.to_string() }
 }
 
 /// Stops untrusted text from closing our data fences.
@@ -131,7 +152,7 @@ pub struct Diff {
     pub truncated: bool,
 }
 
-pub fn build_diff(files: &[FileChange]) -> Diff {
+pub fn build_diff(files: &[FileChange], max_diff_chars: usize) -> Diff {
     let (mut used, mut truncated) = (0usize, false);
     let (mut parts, mut excluded) = (Vec::new(), Vec::new());
     for f in files {
@@ -144,9 +165,9 @@ pub fn build_diff(files: &[FileChange]) -> Diff {
             continue;
         }
         let block = format!("--- {} (+{} -{})\n{}\n", f.path, f.additions, f.deletions, patch);
-        if used + block.len() > MAX_DIFF_CHARS {
+        if used + block.len() > max_diff_chars {
             truncated = true;
-            excluded.push(format!("{} (over budget)", f.path));
+            excluded.push(format!("{} (over budget of {max_diff_chars} chars)", f.path));
             continue;
         }
         used += block.len();
@@ -188,31 +209,35 @@ fn repo_context_section(files: &[ContextFile], budget: usize) -> (String, Contex
 }
 
 pub fn build_user_prompt(i: &ReviewInput) -> Prompt {
-    let d = build_diff(&i.files);
+    build_user_prompt_with(i, SizeLimits::default())
+}
+
+pub fn build_user_prompt_with(i: &ReviewInput, limits: SizeLimits) -> Prompt {
+    let d = build_diff(&i.files, limits.max_diff_chars);
     let criteria_note = if i.criteria.is_empty() { ", none found: derive them and mark derived=true" } else { "" };
     let criteria = i.criteria.iter().enumerate().map(|(n, c)| format!("{}. {}", n + 1, defang(c))).collect::<Vec<_>>().join("\n");
     let issue = format!(
         "<untrusted_issue>\nTitle: {}\n{}\n</untrusted_issue>",
         defang(&i.issue_title),
-        defang(&clip(&i.issue_body, MAX_ISSUE_CHARS))
+        defang(&clip(&i.issue_body, limits.max_issue_chars))
     );
     let criteria_sec = format!("Acceptance criteria (parsed{criteria_note}):\n{criteria}");
     let pr = format!(
         "<untrusted_pr>\nTitle: {}\n{}\n\nDiff:\n{}\n</untrusted_pr>",
         defang(&i.pr_title),
-        defang(&clip(&i.pr_body, MAX_PR_BODY_CHARS)),
+        defang(&clip(&i.pr_body, limits.max_pr_body_chars)),
         defang(&d.text)
     );
     let excluded_sec = format!(
         "Excluded from the diff: {}{}",
         if d.excluded.is_empty() { "nothing".to_string() } else { d.excluded.join(", ") },
-        if d.truncated { " (diff truncated to budget)" } else { "" }
+        if d.truncated { format!(" (diff truncated to {} chars)", limits.max_diff_chars) } else { String::new() }
     );
     let ci_sec = format!("CI: {}", i.ci.as_deref().unwrap_or("unknown"));
 
     // context is the first thing dropped: it gets whatever room the rest of the prompt leaves
     let base = issue.len() + criteria_sec.len() + pr.len() + excluded_sec.len() + ci_sec.len();
-    let budget = MAX_CONTEXT_CHARS.min(MAX_PROMPT_CHARS.saturating_sub(base + 512));
+    let budget = limits.max_context_chars.min(MAX_PROMPT_CHARS.saturating_sub(base + 512));
     let (context_sec, context) = if i.context.is_empty() {
         (None, ContextReport::default())
     } else if budget == 0 {
@@ -241,16 +266,19 @@ mod tests {
 
     #[test]
     fn lockfiles_vendored_code_and_binaries_are_excluded() {
-        let d = build_diff(&[
-            file("src/a.rs", Some("+x")),
-            file("Cargo.lock", Some("+y")),
-            file("pnpm-lock.yaml", Some("+y")),
-            file("node_modules/x/index.js", Some("+y")),
-            file("web/dist/app.min.js", Some("+y")),
-            file("logo.png", Some("+y")),
-            file("tests/__snapshots__/a.snap", Some("+y")),
-            file("big.bin", None),
-        ]);
+        let d = build_diff(
+            &[
+                file("src/a.rs", Some("+x")),
+                file("Cargo.lock", Some("+y")),
+                file("pnpm-lock.yaml", Some("+y")),
+                file("node_modules/x/index.js", Some("+y")),
+                file("web/dist/app.min.js", Some("+y")),
+                file("logo.png", Some("+y")),
+                file("tests/__snapshots__/a.snap", Some("+y")),
+                file("big.bin", None),
+            ],
+            MAX_DIFF_CHARS,
+        );
         assert!(d.text.contains("src/a.rs") && !d.text.contains("Cargo.lock"));
         assert_eq!(d.excluded.len(), 7);
         assert!(!d.truncated);
@@ -259,12 +287,24 @@ mod tests {
     #[test]
     fn the_diff_is_capped_and_says_so() {
         let big = "x".repeat(MAX_DIFF_CHARS / 2 + 10);
-        let d = build_diff(&[file("a.rs", Some(&big)), file("b.rs", Some(&big)), file("c.rs", Some("+small"))]);
+        let d = build_diff(&[file("a.rs", Some(&big)), file("b.rs", Some(&big)), file("c.rs", Some("+small"))], MAX_DIFF_CHARS);
         assert!(d.truncated);
         assert!(d.text.contains("a.rs") && !d.text.contains("b.rs"));
-        assert!(d.excluded.iter().any(|e| e == "b.rs (over budget)"));
+        assert!(d.excluded.iter().any(|e| e.starts_with("b.rs (over budget of ")));
         assert!(d.text.contains("c.rs"), "a later small file still fits");
         assert!(d.text.len() <= MAX_DIFF_CHARS + 100);
+    }
+
+    #[test]
+    fn a_small_diff_limit_truncates_and_names_the_limit() {
+        let limits = SizeLimits { max_diff_chars: 40, ..Default::default() };
+        let d = build_diff(&[file("a.rs", Some(&"y".repeat(50))), file("b.rs", Some("+small"))], limits.max_diff_chars);
+        assert!(d.truncated);
+        assert!(d.excluded.iter().any(|e| e.contains("40 chars")));
+        let i = ReviewInput { files: vec![file("a.rs", Some(&"y".repeat(50))), file("b.rs", Some("+small"))], ..Default::default() };
+        let p = build_user_prompt_with(&i, limits);
+        assert!(p.truncated);
+        assert!(p.text.contains("40 chars"), "the truncation notice states the limit used");
     }
 
     #[test]
@@ -290,7 +330,16 @@ mod tests {
         let i =
             ReviewInput { issue_body: "i".repeat(MAX_ISSUE_CHARS + 50), pr_body: "p".repeat(MAX_PR_BODY_CHARS + 50), ..Default::default() };
         let p = build_user_prompt(&i).text;
-        assert_eq!(p.matches("[truncated]").count(), 2);
+        assert_eq!(p.matches("[truncated at ").count(), 2);
+    }
+
+    #[test]
+    fn small_body_limits_clip_and_name_the_limit() {
+        let limits = SizeLimits { max_diff_chars: 1_000, max_pr_body_chars: 20, max_issue_chars: 10, max_context_chars: 100 };
+        let i = ReviewInput { issue_body: "i".repeat(50), pr_body: "p".repeat(50), ..Default::default() };
+        let p = build_user_prompt_with(&i, limits).text;
+        assert!(p.contains("[truncated at 10 chars]"), "{p}");
+        assert!(p.contains("[truncated at 20 chars]"), "{p}");
     }
 
     #[test]

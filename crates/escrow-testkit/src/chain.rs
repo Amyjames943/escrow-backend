@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use escrow_chain::{
-    BuiltTx, ChainBounty, ChainError, ChainReader, ContractConfig, EventSource, EventsPage, FundParams, RawEvent, TokenInfo,
-    TokenTotals, TxBuilder,
+    BuiltTx, ChainBounty, ChainError, ChainReader, ContractConfig, EventSource, EventsPage, FundParams, RawEvent, TokenInfo, TokenTotals,
+    TxBuilder,
 };
 use escrow_core::BountyStatus;
 use std::{collections::HashMap, sync::Mutex};
@@ -64,15 +64,10 @@ impl ChainReader for FakeChain {
         Ok(*self.ledger.lock().unwrap())
     }
     async fn get_totals(&self, _token: &str) -> Result<TokenTotals, ChainError> {
-        Ok(TokenTotals {
-            funded: 1_000_000_000,
-            released_net: 500_000_000,
-            fees: 10_000_000,
-            refunded: 100_000_000,
-        })
+        Ok(TokenTotals { funded: 1_000_000_000, released_net: 500_000_000, fees: 10_000_000, refunded: 100_000_000 })
     }
-    async fn get_token(&self, token: &str) -> Result<TokenInfo, ChainError> {
-        Ok(TokenInfo { token: token.into(), limit: 10_000_000_000 })
+    async fn get_token(&self, _token: &str) -> Result<Option<TokenInfo>, ChainError> {
+        Ok(Some(TokenInfo { min_amount: 1, max_amount: 10_000_000_000, fee_bps: None }))
     }
     async fn get_oldest_ledger(&self) -> Result<u32, ChainError> {
         Ok(1000)
@@ -151,6 +146,8 @@ impl TxBuilder for FakeTxBuilder {
     }
     async fn build_extend_deadline(&self, maintainer: &str, bounty_id: u64, new_deadline: u64) -> Result<BuiltTx, ChainError> {
         self.record(format!("extend_deadline:{maintainer}:{bounty_id}:{new_deadline}"))
+    async fn build_top_up(&self, maintainer: &str, bounty_id: u64, extra: i128) -> Result<BuiltTx, ChainError> {
+        self.record(format!("top_up:{maintainer}:{bounty_id}:{extra}"))
     }
     async fn build_open_dispute(&self, arbiter: &str, bounty_id: u64) -> Result<BuiltTx, ChainError> {
         self.record(format!("open_dispute:{arbiter}:{bounty_id}"))

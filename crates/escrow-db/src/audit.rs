@@ -47,12 +47,7 @@ pub async fn log<'e>(
 ///
 /// This deliberately does not store the signed transaction envelope, secret
 /// keys, or other sensitive transaction payload data.
-pub async fn log_tx_submit<'e>(
-    ex: impl PgExecutor<'e>,
-    actor: &str,
-    tx_hash: &str,
-    function: &str,
-) -> Result<(), sqlx::Error> {
+pub async fn log_tx_submit<'e>(ex: impl PgExecutor<'e>, actor: &str, tx_hash: &str, function: &str) -> Result<(), sqlx::Error> {
     let data = serde_json::json!({
         "function": function,
     });
@@ -61,11 +56,7 @@ pub async fn log_tx_submit<'e>(
 }
 
 /// Checks whether an audit event with the given action and target already exists.
-pub async fn exists<'e>(
-    ex: impl PgExecutor<'e>,
-    action: &str,
-    target: &str,
-) -> Result<bool, sqlx::Error> {
+pub async fn exists<'e>(ex: impl PgExecutor<'e>, action: &str, target: &str) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS (
             SELECT 1
@@ -104,10 +95,7 @@ pub async fn fees_withdrawn_total<'e>(ex: impl PgExecutor<'e>, token: &str) -> R
 }
 
 /// Returns recent audit entries, newest first.
-pub async fn recent<'e>(
-    ex: impl PgExecutor<'e>,
-    limit: i64,
-) -> Result<Vec<crate::models::AuditEntry>, sqlx::Error> {
+pub async fn recent<'e>(ex: impl PgExecutor<'e>, limit: i64) -> Result<Vec<crate::models::AuditEntry>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, actor, action, target, data, created_at
          FROM audit_log
@@ -140,15 +128,11 @@ pub struct Filter<'a> {
     pub limit: i64,
 }
 
-pub async fn list(
-    pool: &sqlx::PgPool,
-    f: &Filter<'_>,
-) -> Result<Vec<crate::models::AuditEntry>, sqlx::Error> {
+pub async fn list(pool: &sqlx::PgPool, f: &Filter<'_>) -> Result<Vec<crate::models::AuditEntry>, sqlx::Error> {
     // #133 — The WHERE clauses below mirror the `audit_log_lookup` index on
     // (action, target); other dimensions are post-filtered inside the index
     // scan so the plan stays sort-free.
-    let target_pattern =
-        f.target_prefix.map(|p| format!("{}%", p.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")));
+    let target_pattern = f.target_prefix.map(|p| format!("{}%", p.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")));
     let (anchor_created_at, anchor_id) = match f.cursor {
         None => (None, None),
         Some(id) => {
@@ -187,9 +171,7 @@ pub async fn list(
 }
 
 /// Counts `anomaly_detected` audit entries in the last 24 hours.
-pub async fn count_anomalies_24h<'e>(
-    ex: impl PgExecutor<'e>,
-) -> Result<i64, sqlx::Error> {
+pub async fn count_anomalies_24h<'e>(ex: impl PgExecutor<'e>) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT COUNT(*)
          FROM audit_log
@@ -213,10 +195,7 @@ pub struct BrokenLink {
 ///
 /// Verification runs inside Postgres via `audit_verify()`, so it needs no
 /// hashing crate.
-pub async fn verify<'e>(
-    ex: impl PgExecutor<'e>,
-    from_seq: i64,
-) -> Result<Option<BrokenLink>, sqlx::Error> {
+pub async fn verify<'e>(ex: impl PgExecutor<'e>, from_seq: i64) -> Result<Option<BrokenLink>, sqlx::Error> {
     let row: Option<(i64, String, String)> = sqlx::query_as(
         "SELECT broken_seq, broken_id, reason
          FROM audit_verify($1)",
@@ -248,9 +227,7 @@ pub async fn store_verification_result<'e>(
 }
 
 /// Get the latest audit chain verification result
-pub async fn get_latest_verification<'e>(
-    ex: impl PgExecutor<'e>,
-) -> Result<Option<crate::models::AuditVerificationResult>, sqlx::Error> {
+pub async fn get_latest_verification<'e>(ex: impl PgExecutor<'e>) -> Result<Option<crate::models::AuditVerificationResult>, sqlx::Error> {
     sqlx::query_as(
         "SELECT verified_at, status, error_message, details
          FROM audit_verification_results

@@ -5,7 +5,10 @@ use crate::{
     events::{RawEvent, cursor_ledger},
     keys,
     ports::{ChainReader, EventSource, TxBuilder},
-    rpc::{EventsWire, GetTxWire, LatestLedgerWire, LedgerEntriesWire, RetryPolicy, RpcClient, SendWire, SimulateWire, SimulationOk, describe_tx_error},
+    rpc::{
+        EventsWire, GetTxWire, LatestLedgerWire, LedgerEntriesWire, RetryPolicy, RpcClient, SendWire, SimulateWire, SimulationOk,
+        describe_tx_error,
+    },
     scval, tx,
     types::{BuiltTx, ChainBounty, ContractConfig, EventsPage, FundParams, TxOutcome},
 };
@@ -23,17 +26,21 @@ pub struct ChainSettings {
     pub network_passphrase: String,
     pub contract_id: String,
     pub timeout: Duration,
+    /// How long a wallet-signed transaction stays valid, in seconds (#367).
+    pub user_tx_valid_secs: u64,
 }
 
 impl ChainSettings {
-    /// Builds settings with the default 20 s RPC timeout. Use [`Self::with_timeout`] from
-    /// `runtime` to apply a configured `STELLAR_RPC_TIMEOUT_SECS` (#112).
+    /// Builds settings with the default 20 s RPC timeout and 600 s user-tx validity window.
+    /// Use [`Self::with_timeout`] and [`Self::with_user_tx_valid_secs`] from `runtime` to apply
+    /// the operator-tuned values.
     pub fn new(rpc_url: &str, network_passphrase: &str, contract_id: &str) -> Self {
         Self {
             rpc_url: rpc_url.into(),
             network_passphrase: network_passphrase.into(),
             contract_id: contract_id.into(),
             timeout: Duration::from_secs(20),
+            user_tx_valid_secs: USER_TX_VALID_SECS,
         }
     }
 
@@ -41,6 +48,12 @@ impl ChainSettings {
     /// existing callers (fake RPC tests, `escrowd doctor`) keep the 20 s default.
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    /// #367: lets the runtime apply the operator-tuned wallet signing window.
+    pub fn with_user_tx_valid_secs(mut self, secs: u64) -> Self {
+        self.user_tx_valid_secs = secs;
         self
     }
 }
@@ -52,9 +65,11 @@ pub struct SorobanChain {
     pub(crate) network_id: [u8; 32],
     pub(crate) contract: [u8; 32],
     pub(crate) contract_id: Arc<str>,
+    user_tx_valid_secs: u64,
 }
 
-/// How long a transaction we prepare for a person's wallet stays valid: time to open the wallet and approve.
+/// Default how long a transaction we prepare for a person's wallet stays valid: time to open the
+/// wallet and approve. Operators override this via `USER_TX_VALID_SECS` (#367).
 const USER_TX_VALID_SECS: u64 = 600;
 /// The relayer submits immediately; a short window means an unlucky transaction expires instead of lingering.
 pub(crate) const RELAYER_TX_VALID_SECS: u64 = 120;
@@ -68,6 +83,7 @@ impl SorobanChain {
             network_id: tx::network_id(&s.network_passphrase),
             contract: keys::contract_bytes(&s.contract_id)?,
             contract_id: s.contract_id.as_str().into(),
+            user_tx_valid_secs: s.user_tx_valid_secs,
         })
     }
 
@@ -93,8 +109,10 @@ impl SorobanChain {
         let key = LedgerKey::Account(LedgerKeyAccount {
             account_id: AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(keys::account_bytes(address)?))),
         });
-        let wire: LedgerEntriesWire =
-            self.rpc.call("getLedgerEntries", json!({ "keys": [key.to_xdr_base64(Limits::none())?] }), Some(RetryPolicy::DEFAULT_READ)).await?;
+        let wire: LedgerEntriesWire = self
+            .rpc
+            .call("getLedgerEntries", json!({ "keys": [key.to_xdr_base64(Limits::none())?] }), Some(RetryPolicy::DEFAULT_READ))
+            .await?;
         let entry = wire
             .entries
             .and_then(|e| e.into_iter().next())
@@ -113,7 +131,8 @@ impl SorobanChain {
     /// Builds, simulates and assembles a call for `source` to sign. Returns the unsigned envelope as base64.
     async fn prepare(&self, source: &str, function: &str, args: Vec<ScVal>) -> Result<BuiltTx, ChainError> {
         let (seq, _) = self.account(source).await?;
-        let t = tx::invoke_tx(keys::account_bytes(source)?, seq + 1, self.contract, function, args, tx::now_secs() + USER_TX_VALID_SECS)?;
+        let t =
+            tx::invoke_tx(keys::account_bytes(source)?, seq + 1, self.contract, function, args, tx::now_secs() + self.user_tx_valid_secs)?;
         let sim = self.simulate(&t).await?;
         let built = tx::assemble(t, &sim)?;
         let valid_until = tx::max_time(&built).ok_or_else(|| ChainError::Decode("prepared transaction has no time bound".into()))?;
@@ -200,12 +219,21 @@ pub fn parse_token_totals(v: &ScVal) -> Result<crate::types::TokenTotals, ChainE
     })
 }
 
-pub fn parse_token_info(v: &ScVal) -> Result<crate::types::TokenInfo, ChainError> {
+/// `get_token` returns `Option<TokenLimits>`: void when the token is not allowlisted.
+pub fn parse_token_info(v: &ScVal) -> Result<Option<crate::types::TokenInfo>, ChainError> {
+    if matches!(v, ScVal::Void) {
+        return Ok(None);
+    }
     let f = scval::Fields::of(v)?;
-    Ok(crate::types::TokenInfo {
-        token: f.address("token")?,
-        limit: f.i128("limit")?,
-    })
+    Ok(Some(crate::types::TokenInfo {
+        min_amount: f.i128("min_amount")?,
+        max_amount: f.i128("max_amount")?,
+        // contracts deployed before per-token fees have no such field
+        fee_bps: match f.get("fee_bps").ok() {
+            None | Some(ScVal::Void) => None,
+            Some(v) => Some(scval::read_u32(v)?),
+        },
+    }))
 }
 
 #[async_trait]
@@ -227,7 +255,7 @@ impl ChainReader for SorobanChain {
         parse_token_totals(&self.read("get_totals", vec![scval::address(token)?]).await?)
     }
 
-    async fn get_token(&self, token: &str) -> Result<crate::types::TokenInfo, ChainError> {
+    async fn get_token(&self, token: &str) -> Result<Option<crate::types::TokenInfo>, ChainError> {
         parse_token_info(&self.read("get_token", vec![scval::address(token)?]).await?)
     }
 
@@ -309,6 +337,9 @@ impl TxBuilder for SorobanChain {
         }
         let args = vec![scval::address(maintainer)?, scval::u64v(bounty_id), scval::u64v(new_deadline)];
         self.prepare(maintainer, "extend_deadline", args).await
+    async fn build_top_up(&self, maintainer: &str, bounty_id: u64, extra: i128) -> Result<BuiltTx, ChainError> {
+        let args = vec![scval::address(maintainer)?, scval::u64v(bounty_id), scval::i128v(extra)];
+        self.prepare(maintainer, "top_up", args).await
     }
 
     async fn build_open_dispute(&self, arbiter: &str, bounty_id: u64) -> Result<BuiltTx, ChainError> {
@@ -334,7 +365,19 @@ pub fn page_ledger(p: &EventsPage) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::ChainError;
+    use super::{ChainError, ScVal, parse_token_info, scval};
+    use crate::types::TokenInfo;
+
+    #[test]
+    fn get_token_decodes_the_contracts_optional_limits() {
+        assert_eq!(parse_token_info(&ScVal::Void).unwrap(), None);
+        for (fee, expected) in [(ScVal::Void, None), (scval::u32v(250), Some(250))] {
+            let v = scval::map_of(vec![("fee_bps", fee), ("max_amount", scval::i128v(9)), ("min_amount", scval::i128v(1))]);
+            assert_eq!(parse_token_info(&v).unwrap(), Some(TokenInfo { min_amount: 1, max_amount: 9, fee_bps: expected }));
+        }
+        let older = scval::map_of(vec![("max_amount", scval::i128v(9)), ("min_amount", scval::i128v(1))]);
+        assert_eq!(parse_token_info(&older).unwrap().unwrap().fee_bps, None);
+    }
 
     #[test]
     fn busy_error_is_transient() {

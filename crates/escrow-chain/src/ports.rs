@@ -15,8 +15,8 @@ pub trait ChainReader: Send + Sync {
     async fn latest_ledger(&self) -> Result<u32, ChainError>;
     /// Get per-token accounting totals (funded, released, fees, refunded).
     async fn get_totals(&self, token: &str) -> Result<TokenTotals, ChainError>;
-    /// Get per-token info (token address and limit).
-    async fn get_token(&self, token: &str) -> Result<TokenInfo, ChainError>;
+    /// Deposit limits for a token, or `None` when the contract does not allowlist it.
+    async fn get_token(&self, token: &str) -> Result<Option<TokenInfo>, ChainError>;
     /// Get the oldest ledger retained by the RPC (for gap detection).
     async fn get_oldest_ledger(&self) -> Result<u32, ChainError>;
 }
@@ -36,6 +36,7 @@ pub trait TxBuilder: Send + Sync {
     async fn build_refund(&self, maintainer: &str, bounty_id: u64) -> Result<BuiltTx, ChainError>;
     /// Fails with the contract's `InvalidDeadline` when `new_deadline` is outside the contract's limits.
     async fn build_extend_deadline(&self, maintainer: &str, bounty_id: u64, new_deadline: u64) -> Result<BuiltTx, ChainError>;
+    async fn build_top_up(&self, maintainer: &str, bounty_id: u64, extra: i128) -> Result<BuiltTx, ChainError>;
     async fn build_open_dispute(&self, arbiter: &str, bounty_id: u64) -> Result<BuiltTx, ChainError>;
     async fn build_resolve(&self, arbiter: &str, bounty_id: u64, winner: Option<&str>, winner_bps: u32) -> Result<BuiltTx, ChainError>;
     /// Accepts only a signed, single-operation call to *our* contract. Returns the transaction hash.
@@ -50,6 +51,10 @@ pub trait ReleaseSigner: Send + Sync {
     async fn submit_release(&self, bounty_id: u64, winner: &str) -> Result<String, ChainError>;
     async fn wait_for_tx(&self, hash: &str) -> Result<TxOutcome, ChainError>;
     async fn balance_xlm(&self) -> Result<f64, ChainError>;
+    /// Balances of channel accounts (empty when the signer has none), for low-balance alerts (#369).
+    async fn channel_balances_xlm(&self) -> Vec<(String, Result<f64, ChainError>)> {
+        vec![]
+    }
     /// How many releases may be in flight at once. One unless the signer has channel accounts.
     fn max_parallel(&self) -> usize {
         1

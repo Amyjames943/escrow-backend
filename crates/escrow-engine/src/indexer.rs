@@ -433,11 +433,8 @@ pub async fn run(d: IndexerDeps, stop: CancellationToken, interval: StdDuration)
             }
         };
 
-        let mut monitor = PollFailureMonitor::new(
-            FAILURE_ALERT_THRESHOLD,
-            StdDuration::from_secs(1),
-            StdDuration::from_secs(MAX_BACKOFF_SECS),
-        );
+        let mut monitor =
+            PollFailureMonitor::new(FAILURE_ALERT_THRESHOLD, StdDuration::from_secs(1), StdDuration::from_secs(MAX_BACKOFF_SECS));
 
         while !stop.is_cancelled() {
             match poll_once(&d).await {

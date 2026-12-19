@@ -15,7 +15,7 @@ use escrow_engine::{
         CardOutcome, GithubCommenter, GithubNotifier, IssueCommenter, announce_payout, dispute_comment_body, post_dispute_comment,
         refresh_bounty_card, send_refund_reminders, sync_installations,
     },
-    worker::{WorkerDeps, handle_job, run_queue},
+    worker::{WorkerDeps, handle_job, run_alerts_tick, run_queue},
 };
 use escrow_github::{GithubError, InstallationInfo, RepoInfo};
 use escrow_payouts::Notifier;
@@ -62,6 +62,14 @@ async fn the_card_is_posted_once_then_edited_in_place_and_the_label_is_set(pool:
     let b = bounties::get(&pool, 4).await.unwrap().unwrap();
     assert_eq!((b.issue_title.as_str(), b.criteria.len(), b.card_comment_id), ("Retry failed HTTP requests", 2, Some(card.id)));
 
+    // #413: a second refresh with nothing changed renders the same body and makes no GitHub call
+    let calls_before = w.gh.calls().len();
+    assert_eq!(refresh_bounty_card(&w.sync(), 4).await.unwrap(), CardOutcome::Unchanged);
+    assert_eq!(w.gh.with(|s| s.edits.len()), 0, "identical body is not re-sent");
+    assert_eq!(w.gh.calls().len() - calls_before, 1, "only the issue read: {:?}", w.gh.calls());
+
+    // a real change edits the card in place
+    bounties::apply_released(&pool, 4, "e9", "txhash", "GWIN", None).await.unwrap();
     assert_eq!(refresh_bounty_card(&w.sync(), 4).await.unwrap(), CardOutcome::Updated);
     assert_eq!(w.gh.comments().len(), 1, "still one card");
     assert_eq!(w.gh.with(|s| s.edits.len()), 1);
@@ -362,7 +370,7 @@ impl ChainReader for Down {
     async fn get_totals(&self, _token: &str) -> Result<escrow_chain::TokenTotals, ChainError> {
         Err(ChainError::Http("down".into()))
     }
-    async fn get_token(&self, _token: &str) -> Result<escrow_chain::TokenInfo, ChainError> {
+    async fn get_token(&self, _token: &str) -> Result<Option<escrow_chain::TokenInfo>, ChainError> {
         Err(ChainError::Http("down".into()))
     }
     async fn get_oldest_ledger(&self) -> Result<u32, ChainError> {
@@ -396,8 +404,13 @@ async fn health_is_ok_when_dependencies_answer_and_the_indexer_keeps_up(pool: Pg
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn every_alert_condition_is_reported_and_a_calm_system_is_silent(pool: PgPool) {
     let w = world(pool.clone()).await;
-    let calm =
-        AlertInputs { relayer_balance_xlm: Some(Ok(500.0)), min_relayer_xlm: 50.0, latest_ledger: Some(10_000), now: Utc::now() };
+    let calm = AlertInputs {
+        relayer_balance_xlm: Some(Ok(500.0)),
+        min_relayer_xlm: 50.0,
+        channel_balances: vec![],
+        latest_ledger: Some(10_000),
+        now: Utc::now(),
+    };
     assert!(collect_alerts(&w.db, &calm).await.unwrap().is_empty());
 
     open_bounty(&w, 4, 3).await;
@@ -413,7 +426,13 @@ async fn every_alert_condition_is_reported_and_a_calm_system_is_silent(pool: PgP
 
     let all = collect_alerts(
         &w.db,
-        &AlertInputs { relayer_balance_xlm: Some(Ok(3.0)), min_relayer_xlm: 50.0, latest_ledger: Some(10_000), now: Utc::now() },
+        &AlertInputs {
+            relayer_balance_xlm: Some(Ok(3.0)),
+            min_relayer_xlm: 50.0,
+            channel_balances: vec![],
+            latest_ledger: Some(10_000),
+            now: Utc::now(),
+        },
     )
     .await
     .unwrap();
@@ -442,6 +461,7 @@ async fn a_failing_balance_read_produces_its_own_alert(pool: PgPool) {
         &AlertInputs {
             relayer_balance_xlm: Some(Ok(1.0)),
             min_relayer_xlm: 50.0,
+            channel_balances: vec![],
             latest_ledger: Some(10_000),
             now: Utc::now(),
         },
@@ -459,6 +479,7 @@ async fn a_failing_balance_read_produces_its_own_alert(pool: PgPool) {
         &AlertInputs {
             relayer_balance_xlm: Some(Err(signer_error.clone())),
             min_relayer_xlm: 50.0,
+            channel_balances: vec![],
             latest_ledger: Some(10_000),
             now: Utc::now(),
         },
@@ -497,7 +518,13 @@ async fn a_growing_indexer_lag_is_sent_once_per_cooldown(pool: PgPool) {
     let t0 = Instant::now();
     let mut delivered = vec![];
     for (mins, tip) in [(0u64, 9_075u32), (1, 9_090), (10, 9_200), (59, 9_900), (60, 9_960)] {
-        let inputs = AlertInputs { relayer_balance_xlm: None, min_relayer_xlm: 50.0, latest_ledger: Some(tip), now: Utc::now() };
+        let inputs = AlertInputs {
+            relayer_balance_xlm: None,
+            min_relayer_xlm: 50.0,
+            channel_balances: vec![],
+            latest_ledger: Some(tip),
+            now: Utc::now(),
+        };
         let alerts = collect_alerts(&w.db, &inputs).await.unwrap();
         delivered.extend(s.send(&alerts, t0 + std::time::Duration::from_secs(mins * 60)).await);
     }
@@ -623,6 +650,41 @@ async fn a_job_that_can_never_succeed_is_parked_dead_with_its_reason_and_the_del
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]
+async fn webhook_job_with_missing_id_or_event_is_buried_dead(pool: PgPool) {
+    let w = world(pool.clone()).await;
+    jobs::enqueue(&pool, kinds::WEBHOOK, &json!({ "event": "ping" }), Utc::now(), 3, None).await.unwrap();
+    jobs::enqueue(&pool, kinds::WEBHOOK, &json!({ "id": "d-no-event", "event": 123 }), Utc::now(), 3, None).await.unwrap();
+    let stop = CancellationToken::new();
+    let q = tokio::spawn(run_queue(worker(&w, None), stop.clone(), 1, std::time::Duration::from_millis(10)));
+    until(|| async { status_of(&pool, "webhook").await == ["dead", "dead"] }).await;
+    stop.cancel();
+    q.await.unwrap();
+    let errors: Vec<(Option<String>, i32)> =
+        sqlx::query_as("SELECT last_error, attempts FROM jobs WHERE kind = 'webhook' ORDER BY id").fetch_all(&pool).await.unwrap();
+    assert_eq!(errors.len(), 2);
+    assert!(errors[0].0.as_deref().unwrap_or_default().contains("`id`"));
+    assert!(errors[1].0.as_deref().unwrap_or_default().contains("`event`"));
+    assert!(errors.iter().all(|(_, attempts)| *attempts == 1));
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn exhausted_expired_lease_is_reaped_on_alerts_tick(pool: PgPool) {
+    let w = world(pool.clone()).await;
+    jobs::enqueue(&pool, kinds::WEBHOOK, &json!({ "id": "d-exp", "event": "ping" }), Utc::now(), 1, None).await.unwrap();
+    // Claim with an already-expired lease and no attempts left (attempts == 1 == max_attempts).
+    let job = jobs::claim(&pool, &[kinds::WEBHOOK], -10).await.unwrap().unwrap();
+    assert_eq!(job.attempts, 1);
+    assert_eq!(jobs::count_dead(&pool).await.unwrap(), 0);
+
+    run_alerts_tick(&worker(&w, None)).await;
+    assert_eq!(jobs::count_dead(&pool).await.unwrap(), 1);
+    assert_eq!(status_of(&pool, kinds::WEBHOOK).await, ["dead"]);
+    let last_error: Option<String> =
+        sqlx::query_scalar("SELECT last_error FROM jobs WHERE kind = $1").bind(kinds::WEBHOOK).fetch_one(&pool).await.unwrap();
+    assert_eq!(last_error.as_deref(), Some("lease expired"));
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
 async fn many_jobs_across_several_workers_each_run_exactly_once(pool: PgPool) {
     let w = world(pool.clone()).await;
     for n in 0..25 {
@@ -699,4 +761,72 @@ async fn card_and_announce_jobs_validate_their_payload(pool: PgPool) {
     unknown.kind = "mystery".into();
     assert!(handle_job(&worker(&w, None), &unknown).await.is_err());
     let _ = (BountyStatus::Open, prs::get(&pool, 1).await);
+}
+
+// ---------------- enqueue notifications ----------------
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn enqueue_notifies_only_on_commit_and_not_when_deduplicated(pool: PgPool) {
+    use std::time::Duration;
+    let mut listener = jobs::listen(&pool).await.unwrap();
+    let quiet = Duration::from_millis(200);
+
+    let mut tx = pool.begin().await.unwrap();
+    kinds::enqueue_card_refresh(&mut *tx, 1).await.unwrap();
+    assert!(tokio::time::timeout(quiet, listener.recv()).await.is_err(), "nothing before commit");
+    tx.commit().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), listener.recv()).await.expect("notified on commit").unwrap();
+
+    kinds::enqueue_card_refresh(&pool, 1).await.unwrap();
+    assert!(tokio::time::timeout(quiet, listener.recv()).await.is_err(), "a deduplicated enqueue is silent");
+}
+
+/// Latency from enqueue to done, with a fallback poll far longer than a notification takes.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_notification_beats_the_poll_interval(pool: PgPool) {
+    use std::time::Duration;
+    const POLL: Duration = Duration::from_secs(3);
+    let settle = Duration::from_millis(500); // long enough for the worker to find nothing and go idle
+    let w = world(pool.clone()).await;
+
+    // before: the old loop, claim then sleep for the whole interval
+    let polling = tokio::spawn({
+        let pool = pool.clone();
+        async move {
+            while jobs::claim(&pool, &[kinds::WEBHOOK], 60).await.unwrap().is_none() {
+                tokio::time::sleep(POLL).await;
+            }
+        }
+    });
+    tokio::time::sleep(settle).await;
+    let start = Instant::now();
+    kinds::enqueue_webhook(&pool, "before", "ping", &json!({})).await.unwrap();
+    polling.await.unwrap();
+    let before = start.elapsed();
+
+    // after: the real worker
+    let stop = CancellationToken::new();
+    let q = tokio::spawn(run_queue(worker(&w, None), stop.clone(), 1, POLL));
+    tokio::time::sleep(settle).await;
+    webhooks::insert_delivery(&pool, "after", "ping").await.unwrap();
+    let start = Instant::now();
+    kinds::enqueue_webhook(&pool, "after", "ping", &json!({})).await.unwrap();
+    until(|| async {
+        sqlx::query_scalar::<_, bool>("SELECT status = 'done' FROM jobs WHERE dedupe_key = 'webhook:after'").fetch_one(&pool).await.unwrap()
+    })
+    .await;
+    let after = start.elapsed();
+    stop.cancel();
+    q.await.unwrap();
+
+    println!("enqueue latency: before (polling) {before:?}, after (LISTEN/NOTIFY) {after:?}");
+    assert!(after < before && after < Duration::from_secs(1), "before {before:?}, after {after:?}");
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn rpc_totals_accumulate_across_saves(pool: PgPool) {
+    let row = |v| ("getHealth".to_string(), "success".to_string(), v);
+    escrow_db::rpc_metrics::add(&pool, &[row(2)]).await.unwrap();
+    escrow_db::rpc_metrics::add(&pool, &[row(3)]).await.unwrap();
+    assert_eq!(escrow_db::rpc_metrics::all(&pool).await.unwrap(), [row(5)]);
 }

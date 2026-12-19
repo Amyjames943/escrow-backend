@@ -21,9 +21,11 @@ impl TokenSymbol {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     Fund { amount: i128, token: TokenSymbol, days: u32 },
+    Topup { amount: i128 },
     Dispute { reason: String },
     Extend { days: u32 },
     Review,
+    Status,
     Help,
     Error(String),
 }
@@ -36,6 +38,15 @@ pub const EXTEND_USAGE: &str = "Usage: /bounty extend <days>d";
 fn parse_days(s: &str) -> Option<u32> {
     let n = s.strip_suffix(['d', 'D'])?;
     ((1..=3).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit())).then(|| n.parse().ok()).flatten()
+pub const USAGE: &str = "Usage: /bounty <amount> [USDC|XLM] [<days>d] | /bounty topup <amount>";
+
+/// Shared amount parser for `/bounty` and `/bounty topup`.
+fn parse_amount(s: &str) -> Result<i128, String> {
+    let amount = to_base_units(s).map_err(|_| format!("Invalid amount \"{s}\"."))?;
+    if amount <= 0 {
+        return Err("Amount must be greater than zero.".into());
+    }
+    Ok(amount)
 }
 
 /// Returns `None` if the comment is not a `/bounty` command at all.
@@ -52,6 +63,9 @@ pub fn parse_command(body: &str) -> Option<Command> {
     }
     if head == "review" {
         return Some(Command::Review);
+    }
+    if head == "status" {
+        return Some(Command::Status);
     }
     if head == "dispute" {
         let reason = rest[1..].join(" ");
@@ -74,12 +88,19 @@ pub fn parse_command(body: &str) -> Option<Command> {
         });
     }
     let amount = match to_base_units(rest[0]) {
-        Ok(a) => a,
-        Err(_) => return Some(Command::Error(format!("Invalid amount \"{}\".", rest[0]))),
-    };
-    if amount <= 0 {
-        return Some(Command::Error("Amount must be greater than zero.".into()));
+    if head == "topup" {
+        let Some(raw) = rest.get(1) else {
+            return Some(Command::Error(format!("Please give an amount. {USAGE}")));
+        };
+        return Some(match parse_amount(raw) {
+            Ok(amount) => Command::Topup { amount },
+            Err(m) => Command::Error(m),
+        });
     }
+    let amount = match parse_amount(rest[0]) {
+        Ok(a) => a,
+        Err(m) => return Some(Command::Error(m)),
+    };
     let mut token = TokenSymbol::Usdc;
     let mut days = DEFAULT_DAYS;
     for p in &rest[1..] {
@@ -139,6 +160,7 @@ mod tests {
         assert_eq!(parse_command("/bounty"), Some(Command::Help));
         assert_eq!(parse_command("/bounty HELP"), Some(Command::Help));
         assert_eq!(parse_command("/bounty review"), Some(Command::Review));
+        assert_eq!(parse_command("/bounty Status"), Some(Command::Status));
         assert_eq!(
             parse_command("/bounty dispute the PR was never reviewed"),
             Some(Command::Dispute { reason: "the PR was never reviewed".into() })
@@ -161,6 +183,12 @@ mod tests {
             assert!(matches!(parse_command(bad), Some(Command::Error(m)) if m.contains("extend <days>d")), "{bad}");
         }
         assert!(matches!(parse_command("/bounty extend 0d"), Some(Command::Error(m)) if m.contains("at least 1 day")));
+    fn topup_reuses_the_amount_parser() {
+        assert_eq!(parse_command("/bounty topup 25"), Some(Command::Topup { amount: 250_000_000 }));
+        assert_eq!(parse_command("/bounty TOPUP 0.5"), Some(Command::Topup { amount: 5_000_000 }));
+        assert!(matches!(parse_command("/bounty topup"), Some(Command::Error(_))));
+        assert!(matches!(parse_command("/bounty topup abc"), Some(Command::Error(m)) if m.contains("Invalid amount")));
+        assert!(matches!(parse_command("/bounty topup 0"), Some(Command::Error(m)) if m.contains("greater than zero")));
     }
 
     #[test]

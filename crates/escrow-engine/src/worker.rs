@@ -8,7 +8,7 @@ use crate::{
     dispatch::{DispatchDeps, dispatch_webhook},
     error::EngineError,
     jobs as kinds,
-    ops::{AlertInputs, AlertSender, Alert, collect_alerts},
+    ops::{Alert, AlertInputs, AlertSender, collect_alerts, flush_rpc_metrics},
     ports::ReviewRunner,
     pulls::recover_missed_merges,
     sync::{
@@ -17,12 +17,24 @@ use crate::{
 };
 use chrono::{Duration as ChronoDuration, Utc};
 use escrow_chain::{ChainReader, ReleaseSigner};
-use escrow_db::{Db, Job, audit, jobs, sessions, webhooks};
-use std::{sync::Arc, time::Duration};
+use escrow_db::{
+    Db, Job,
+    job_metrics::{self, Outcome},
+    jobs, sessions, webhooks,
+};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
 const LEASE_SECS: i64 = 180;
+/// Pause before re-subscribing after the LISTEN connection fails; polling covers the gap.
+const LISTEN_RETRY: Duration = Duration::from_secs(5);
+/// How often this process's RPC call counts are added to the shared totals.
+const RPC_METRICS_EVERY: Duration = Duration::from_secs(15);
 /// How often open linked PRs are re-checked on GitHub for a merge whose webhook was missed.
 const MERGE_RECOVERY_EVERY: Duration = Duration::from_secs(10 * 60);
 /// PRs asked about per pass, so recovery never eats much of an installation's GitHub budget.
@@ -51,12 +63,20 @@ fn payload_i64(job: &Job, key: &str) -> Result<i64, EngineError> {
     job.payload.get(key).and_then(|v| v.as_i64()).ok_or_else(|| EngineError::Payload(format!("job {} has no `{key}`", job.id)))
 }
 
+fn payload_str<'a>(job: &'a Job, key: &str) -> Result<&'a str, EngineError> {
+    job.payload
+        .get(key)
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| EngineError::Payload(format!("job {} has no `{key}`", job.id)))
+}
+
 /// Runs one job. The returned label is for logs.
 pub async fn handle_job(w: &WorkerDeps, job: &Job) -> Result<String, EngineError> {
     match job.kind.as_str() {
         kinds::WEBHOOK => {
-            let id = job.payload.get("id").and_then(|v| v.as_str()).unwrap_or_default().to_string();
-            let event = job.payload.get("event").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+            let id = payload_str(job, "id")?.to_string();
+            let event = payload_str(job, "event")?.to_string();
             let payload = job.payload.get("payload").cloned().unwrap_or_default();
             match dispatch_webhook(&w.dispatch, &event, &payload).await {
                 Ok(label) => {
@@ -96,7 +116,27 @@ pub async fn handle_job(w: &WorkerDeps, job: &Job) -> Result<String, EngineError
     }
 }
 
-/// Claims and runs jobs until stopped. `concurrency` workers share the queue.
+/// Turns enqueue notifications into wake-ups for every idle worker.
+async fn forward_notifications(db: Db, wake: watch::Sender<()>, stop: CancellationToken) {
+    while !stop.is_cancelled() {
+        let listening = async {
+            let mut listener = jobs::listen(&db.pool).await?;
+            loop {
+                // also sent on (re)subscribe: anything enqueued while nobody listened is picked up now
+                wake.send_replace(());
+                listener.try_recv().await?;
+            }
+        };
+        let failed: Result<(), sqlx::Error> = tokio::select! { _ = stop.cancelled() => return, r = listening => r };
+        if let Err(e) = failed {
+            tracing::warn!(error = %e, "job notifications unavailable; polling until they return");
+        }
+        tokio::select! { _ = stop.cancelled() => return, _ = tokio::time::sleep(LISTEN_RETRY) => {} }
+    }
+}
+
+/// Claims and runs jobs until stopped. `concurrency` workers share the queue. An idle worker wakes on an
+/// enqueue notification, and polls every `poll` for delayed jobs, retries and missed notifications.
 pub async fn run_queue(w: Arc<WorkerDeps>, stop: CancellationToken, concurrency: usize, poll: Duration) {
     let mut kinds_to_run: Vec<&str> = vec![kinds::WEBHOOK, kinds::CARD_REFRESH, kinds::PAYOUT_ANNOUNCE, kinds::DISPUTE_COMMENT];
     if w.reviews.is_some() {
@@ -111,14 +151,18 @@ pub async fn run_queue(w: Arc<WorkerDeps>, stop: CancellationToken, concurrency:
         return;
     }
     let mut tasks = tokio::task::JoinSet::new();
-    for n in 0..concurrency.max(1) {
-        let (w, stop, kinds_to_run) = (w.clone(), stop.clone(), kinds_to_run.clone());
+    let (wake_tx, wake_rx) = watch::channel(());
+    tasks.spawn(forward_notifications(w.db.clone(), wake_tx, stop.clone()));
+    for n in 0..concurrency {
+        let (w, stop, kinds_to_run, mut wake) = (w.clone(), stop.clone(), kinds_to_run.clone(), wake_rx.clone());
         tasks.spawn(async move {
             while !stop.is_cancelled() {
+                // marked before claiming, so a job enqueued during the claim still wakes this worker
+                wake.mark_unchanged();
                 match jobs::claim(&w.db.pool, &kinds_to_run, LEASE_SECS).await {
                     Ok(Some(job)) => run_one(&w, &job, n).await,
                     Ok(None) => {
-                        tokio::select! { _ = stop.cancelled() => break, _ = tokio::time::sleep(poll) => {} }
+                        tokio::select! { _ = stop.cancelled() => break, Ok(()) = wake.changed() => {}, _ = tokio::time::sleep(poll) => {} }
                     }
                     Err(e) => {
                         tracing::error!(error = %e, "could not claim a job");
@@ -142,12 +186,16 @@ async fn run_one(w: &WorkerDeps, job: &Job, worker: usize) {
     }
     async move {
     let pool = &w.db.pool;
-    match handle_job(w, job).await {
+    let started = Instant::now();
+    let result = handle_job(w, job).await;
+    let elapsed = started.elapsed();
+    let outcome = match result {
         Ok(label) => {
             tracing::info!(worker, job = job.id, kind = %job.kind, %label, "job done");
             if let Err(e) = jobs::complete(pool, job.id).await {
                 tracing::error!(job = job.id, error = %e, "could not mark the job done");
             }
+            Outcome::Success
         }
         Err(e) if e.is_transient() => {
             let mut wait = retry_backoff_secs(job.attempts);
@@ -157,15 +205,27 @@ async fn run_one(w: &WorkerDeps, job: &Job, worker: usize) {
             }
             tracing::warn!(worker, job = job.id, kind = %job.kind, attempt = job.attempts, error = %e, retry_in_secs = wait, "job failed, will retry");
             match jobs::fail(pool, job.id, &e.to_string(), wait).await {
-                Ok(true) => tracing::error!(job = job.id, kind = %job.kind, "job gave up after its last attempt"),
-                Ok(false) => {}
-                Err(db) => tracing::error!(job = job.id, error = %db, "could not record the failure"),
+                Ok(true) => {
+                    tracing::error!(job = job.id, kind = %job.kind, "job gave up after its last attempt");
+                    Outcome::Dead
+                }
+                Ok(false) => Outcome::Retry,
+                Err(db) => {
+                    tracing::error!(job = job.id, error = %db, "could not record the failure");
+                    // the lease lapses and the job is claimed again
+                    Outcome::Retry
+                }
             }
         }
         Err(e) => {
             tracing::error!(worker, job = job.id, kind = %job.kind, error = %e, "job can never succeed; parked as dead");
             let _ = jobs::bury(pool, job.id, &e.to_string()).await;
+            Outcome::Dead
         }
+    };
+    // best effort: losing a sample must never affect the job
+    if let Err(e) = job_metrics::observe(pool, &job.kind, outcome, elapsed).await {
+        tracing::warn!(job = job.id, error = %e, "could not save job metrics");
     }
     }
     .instrument(span)
@@ -179,11 +239,14 @@ pub async fn run_periodic(w: Arc<WorkerDeps>, stop: CancellationToken) {
     let mut merges = tokio::time::interval(MERGE_RECOVERY_EVERY);
     let mut housekeeping = tokio::time::interval(Duration::from_secs(6 * 3600));
     let mut solvency = tokio::time::interval(Duration::from_secs(3600));
+    let mut rpc_metrics = tokio::time::interval(RPC_METRICS_EVERY);
+    let mut pending_wallets = tokio::time::interval(Duration::from_secs(5 * 60));
     // where the merge recovery walk continues: each pass checks the next batch, wrapping around at the end
     let mut merges_after: Option<i64> = None;
     loop {
         tokio::select! {
             _ = stop.cancelled() => break,
+            _ = rpc_metrics.tick() => flush_rpc_metrics_logged(&w.db).await,
             _ = merges.tick(), if w.github_configured => {
                 match recover_missed_merges(&w.dispatch.pulls, w.sync.gh.as_ref(), merges_after, MERGE_RECOVERY_BATCH).await {
                     Ok(sweep) => {
@@ -203,25 +266,12 @@ pub async fn run_periodic(w: Arc<WorkerDeps>, stop: CancellationToken) {
                     Err(e) => tracing::warn!(error = %e, "reminders skipped"),
                 }
             }
-            _ = alerts.tick() => {
-                // #108: the failed-read case is its own alert, so pass the Result through rather
-                // than silently collapsing the error to None.
-                let balance = match &w.relayer {
-                    Some(r) => Some(r.balance_xlm().await.map_err(|e| e.to_string())),
-                    None => None,
-                };
-                let tip = w.chain.latest_ledger().await.ok();
-                match collect_alerts(&w.db, &AlertInputs { relayer_balance_xlm: balance, min_relayer_xlm: w.min_relayer_xlm, latest_ledger: tip, now: Utc::now() }).await {
-                    Ok(msgs) => { w.alerts.send(&msgs, std::time::Instant::now()).await; }
-                    Err(e) => tracing::warn!(error = %e, "alert check failed"),
-                }
-            }
+            _ = alerts.tick() => run_alerts_tick(&w).await,
             _ = housekeeping.tick() => {
                 let now = Utc::now();
                 let _ = sessions::purge_expired(&w.db.pool, now).await;
                 let _ = sessions::purge_challenges(&w.db.pool, now - ChronoDuration::days(1)).await;
                 let _ = jobs::purge_done(&w.db.pool, now - ChronoDuration::days(7)).await;
-                let _ = jobs::reap_exhausted(&w.db.pool).await;
                 // rate-limit windows older than a day are never read again (the shared limiter counts per window)
                 let _ = escrow_db::rate_limits::prune(&w.db.pool, 86_400).await;
             }
@@ -232,8 +282,56 @@ pub async fn run_periodic(w: Arc<WorkerDeps>, stop: CancellationToken) {
                     Err(e) => tracing::warn!(error = %e, "solvency check skipped"),
                 }
             }
+            _ = pending_wallets.tick() => {
+                match escrow_payouts::sweep_pending_wallets(&w.dispatch.pulls.payouts).await {
+                    Ok(n) if n > 0 => tracing::info!(advanced = n, "swept pending-wallet payouts"),
+                    Ok(_) => {}
+                    Err(e) => tracing::warn!(error = %e, "pending-wallet payout sweep skipped"),
+                }
+            }
         }
-        Err(e) => Err(format!("verification error: {}", e)),
+    }
+    flush_rpc_metrics_logged(&w.db).await;
+}
+
+pub async fn run_alerts_tick(w: &WorkerDeps) {
+    if let Err(e) = jobs::reap_exhausted(&w.db.pool).await {
+        tracing::warn!(error = %e, "reap_exhausted failed");
+    }
+    // #108: the failed-read case is its own alert, so pass the Result through rather
+    // than silently collapsing the error to None.
+    let balance = match &w.relayer {
+        Some(r) => Some(r.balance_xlm().await.map_err(|e| e.to_string())),
+        None => None,
+    };
+    // #369: every channel account is checked too; a dry one is quarantined and stalls payouts.
+    let channel_balances = match &w.relayer {
+        Some(r) => r.channel_balances_xlm().await.into_iter().map(|(addr, bal)| (addr, bal.map_err(|e| e.to_string()))).collect(),
+        None => vec![],
+    };
+    let tip = w.chain.latest_ledger().await.ok();
+    match collect_alerts(
+        &w.db,
+        &AlertInputs {
+            relayer_balance_xlm: balance,
+            min_relayer_xlm: w.min_relayer_xlm,
+            channel_balances,
+            latest_ledger: tip,
+            now: Utc::now(),
+        },
+    )
+    .await
+    {
+        Ok(msgs) => {
+            w.alerts.send(&msgs, Instant::now()).await;
+        }
+        Err(e) => tracing::warn!(error = %e, "alert check failed"),
+    }
+}
+
+async fn flush_rpc_metrics_logged(db: &Db) {
+    if let Err(e) = flush_rpc_metrics(db).await {
+        tracing::warn!(error = %e, "could not save RPC metrics; they are kept for the next attempt");
     }
 }
 
@@ -242,9 +340,7 @@ async fn run_solvency_checks(
     chain: &dyn escrow_chain::ChainReader,
     alerts: &Arc<AlertSender>,
 ) -> Result<usize, Box<dyn std::error::Error + Send + Sync>> {
-    let tokens: Vec<String> = sqlx::query_scalar("SELECT DISTINCT token FROM bounties ORDER BY token")
-        .fetch_all(&db.pool)
-        .await?;
+    let tokens: Vec<String> = sqlx::query_scalar("SELECT DISTINCT token FROM bounties ORDER BY token").fetch_all(&db.pool).await?;
 
     for token in &tokens {
         match crate::solvency::check_token_solvency(db, chain, token).await {
@@ -252,7 +348,7 @@ async fn run_solvency_checks(
                 if let Some(msg) = alert_msg {
                     tracing::warn!(token = %token, severity = ?check.severity, "solvency alert: {}", msg);
                     if check.severity == crate::solvency::SolvencySeverity::Critical {
-                        alerts.send(&[Alert::new(&format!("solvency_{}", token), msg)], std::time::Instant::now()).await;
+                        alerts.send(&[Alert::new(format!("solvency_{token}"), msg)], Instant::now()).await;
                     }
                 }
             }

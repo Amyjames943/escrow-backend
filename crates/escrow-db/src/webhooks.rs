@@ -80,7 +80,7 @@ pub mod subscriptions {
         sqlx::query_as(
             "INSERT INTO webhook_subscriptions (id, url, secret, events, created_by)
              VALUES ($1, $2, $3, $4::TEXT[], $5)
-             RETURNING id, url, secret, events, enabled, created_by, created_at"
+             RETURNING id, url, secret, events, enabled, created_by, created_at",
         )
         .bind(id)
         .bind(url)
@@ -92,18 +92,16 @@ pub mod subscriptions {
     }
 
     pub async fn get<'e>(ex: impl PgExecutor<'e>, id: &str) -> Result<Option<WebhookSubscription>, sqlx::Error> {
-        sqlx::query_as(
-            "SELECT id, url, secret, events, enabled, created_by, created_at FROM webhook_subscriptions WHERE id = $1"
-        )
-        .bind(id)
-        .fetch_optional(ex)
-        .await
+        sqlx::query_as("SELECT id, url, secret, events, enabled, created_by, created_at FROM webhook_subscriptions WHERE id = $1")
+            .bind(id)
+            .fetch_optional(ex)
+            .await
     }
 
     pub async fn list_by_user<'e>(ex: impl PgExecutor<'e>, user_id: i64) -> Result<Vec<WebhookSubscription>, sqlx::Error> {
         sqlx::query_as(
             "SELECT id, url, secret, events, enabled, created_by, created_at FROM webhook_subscriptions
-             WHERE created_by = $1 ORDER BY created_at DESC"
+             WHERE created_by = $1 ORDER BY created_at DESC",
         )
         .bind(user_id)
         .fetch_all(ex)
@@ -123,26 +121,21 @@ pub mod subscriptions {
         if enabled_only {
             sqlx::query_as(
                 "SELECT id, url, secret, events, enabled, created_by, created_at FROM webhook_subscriptions
-                 WHERE enabled = true ORDER BY created_at DESC"
+                 WHERE enabled = true ORDER BY created_at DESC",
             )
             .fetch_all(ex)
             .await
         } else {
             sqlx::query_as(
                 "SELECT id, url, secret, events, enabled, created_by, created_at FROM webhook_subscriptions
-                 ORDER BY created_at DESC"
+                 ORDER BY created_at DESC",
             )
             .fetch_all(ex)
             .await
         }
     }
 
-    pub async fn update_events<'e>(
-        ex: impl PgExecutor<'e>,
-        id: &str,
-        events: &[&str],
-        user_id: i64,
-    ) -> Result<bool, sqlx::Error> {
+    pub async fn update_events<'e>(ex: impl PgExecutor<'e>, id: &str, events: &[&str], user_id: i64) -> Result<bool, sqlx::Error> {
         sqlx::query("UPDATE webhook_subscriptions SET events = $1::TEXT[] WHERE id = $2 AND created_by = $3")
             .bind(events)
             .bind(id)

@@ -50,3 +50,33 @@ jobs:
       - run: rustup show active-toolchain || rustup toolchain install
       - name: Merge-to-payout on testnet
         run: cargo run --locked -p escrowd -- e2e
+
+  eval:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      DATABASE_URL: postgres://localhost/eval
+      SESSION_SECRET: nightly-eval-session-secret-32chars
+      CSRF_SECRET: nightly-eval-csrf-secret-32chars-xx
+      GITHUB_WEBHOOK_SECRET: nightly-eval-webhook-secret-32chars
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
+      - run: rustup show active-toolchain || rustup toolchain install
+      - name: AI reviewer eval (JUnit)
+        id: eval
+        run: cargo run --locked -p escrowd -- eval --format junit | tee eval-junit.xml
+      - name: Upload JUnit results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: eval-junit
+          path: eval-junit.xml

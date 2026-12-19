@@ -7,5 +7,6 @@ CREATE TABLE audit_verification_results (
   details           JSONB NOT NULL DEFAULT '{}'
 );
 
--- Keep only the most recent result for quick lookup
-CREATE UNIQUE INDEX audit_verification_latest ON audit_verification_results ((true)) WHERE verified_at = (SELECT max(verified_at) FROM audit_verification_results);
+-- Newest result first, for the "latest verification" lookup. (Postgres rejects a subquery in an
+-- index predicate, so the original partial unique index could never be created.)
+CREATE INDEX audit_verification_latest ON audit_verification_results (verified_at DESC);
