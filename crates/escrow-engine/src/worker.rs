@@ -31,6 +31,8 @@ use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
 const LEASE_SECS: i64 = 180;
+/// How often a running job renews its lease (one third of the lease window).
+const LEASE_HEARTBEAT: Duration = Duration::from_secs(LEASE_SECS as u64 / 3);
 /// Pause before re-subscribing after the LISTEN connection fails; polling covers the gap.
 const LISTEN_RETRY: Duration = Duration::from_secs(5);
 /// How often this process's RPC call counts are added to the shared totals.
@@ -138,6 +140,19 @@ async fn forward_notifications(db: Db, wake: watch::Sender<()>, stop: Cancellati
 /// Claims and runs jobs until stopped. `concurrency` workers share the queue. An idle worker wakes on an
 /// enqueue notification, and polls every `poll` for delayed jobs, retries and missed notifications.
 pub async fn run_queue(w: Arc<WorkerDeps>, stop: CancellationToken, concurrency: usize, poll: Duration) {
+    run_queue_with_lease(w, stop, concurrency, poll, LEASE_SECS, LEASE_HEARTBEAT).await;
+}
+
+/// Like [`run_queue`], with explicit lease duration and heartbeat interval (used by tests to exercise
+/// lease renewal without waiting for the 3-minute production lease).
+pub async fn run_queue_with_lease(
+    w: Arc<WorkerDeps>,
+    stop: CancellationToken,
+    concurrency: usize,
+    poll: Duration,
+    lease_secs: i64,
+    heartbeat_every: Duration,
+) {
     let mut kinds_to_run: Vec<&str> = vec![kinds::WEBHOOK, kinds::CARD_REFRESH, kinds::PAYOUT_ANNOUNCE, kinds::DISPUTE_COMMENT];
     if w.reviews.is_some() {
         kinds_to_run.push(kinds::REVIEW);
@@ -159,8 +174,8 @@ pub async fn run_queue(w: Arc<WorkerDeps>, stop: CancellationToken, concurrency:
             while !stop.is_cancelled() {
                 // marked before claiming, so a job enqueued during the claim still wakes this worker
                 wake.mark_unchanged();
-                match jobs::claim(&w.db.pool, &kinds_to_run, LEASE_SECS).await {
-                    Ok(Some(job)) => run_one(&w, &job, n).await,
+                match jobs::claim(&w.db.pool, &kinds_to_run, lease_secs).await {
+                    Ok(Some(job)) => run_one(&w, &job, n, lease_secs, heartbeat_every).await,
                     Ok(None) => {
                         tokio::select! { _ = stop.cancelled() => break, Ok(()) = wake.changed() => {}, _ = tokio::time::sleep(poll) => {} }
                     }
@@ -175,7 +190,33 @@ pub async fn run_queue(w: Arc<WorkerDeps>, stop: CancellationToken, concurrency:
     while tasks.join_next().await.is_some() {}
 }
 
-async fn run_one(w: &WorkerDeps, job: &Job, worker: usize) {
+/// Periodically extends `locked_until` while a job is running. Stops immediately when `done` is
+/// cancelled or when the job is no longer owned by this attempt.
+async fn heartbeat_lease(pool: sqlx::PgPool, job_id: i64, attempts: i32, lease_secs: i64, every: Duration, done: CancellationToken) {
+    let mut tick = tokio::time::interval(every.max(Duration::from_millis(10)));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // The first tick fires immediately; consume it so the first renewal runs after `every`.
+    tick.tick().await;
+    loop {
+        tokio::select! {
+            _ = done.cancelled() => break,
+            _ = tick.tick() => {
+                match jobs::extend_lease(&pool, job_id, attempts, lease_secs).await {
+                    Ok(true) => tracing::debug!(job = job_id, attempts, "extended job lease"),
+                    Ok(false) => {
+                        tracing::warn!(job = job_id, attempts, "job lease no longer owned; stopping heartbeat");
+                        break;
+                    }
+                    Err(e) => {
+                        tracing::warn!(job = job_id, attempts, error = %e, "could not extend job lease");
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn run_one(w: &WorkerDeps, job: &Job, worker: usize, lease_secs: i64, heartbeat_every: Duration) {
     // For webhook jobs the GitHub delivery id is the request's correlation id: log it the same way the
     // HTTP layer logs x-request-id, so one search finds the request, its job and every retry.
     let span = tracing::info_span!("job", worker, job = job.id, kind = %job.kind, request_id = tracing::field::Empty);
@@ -187,7 +228,13 @@ async fn run_one(w: &WorkerDeps, job: &Job, worker: usize) {
     async move {
     let pool = &w.db.pool;
     let started = Instant::now();
+    let hb_stop = CancellationToken::new();
+    // Cancelling on drop ensures a panicked or aborted worker stops renewing its lease immediately.
+    let _hb_guard = hb_stop.clone().drop_guard();
+    let hb = tokio::spawn(heartbeat_lease(pool.clone(), job.id, job.attempts, lease_secs, heartbeat_every, hb_stop.clone()));
     let result = handle_job(w, job).await;
+    hb_stop.cancel();
+    let _ = hb.await;
     let elapsed = started.elapsed();
     let outcome = match result {
         Ok(label) => {

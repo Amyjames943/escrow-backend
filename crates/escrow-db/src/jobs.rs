@@ -102,6 +102,25 @@ pub async fn claim<'e>(ex: impl PgExecutor<'e>, kinds: &[&str], lease_secs: i64)
     .await
 }
 
+/// Extends a running job's lease by `lease_secs` from now.
+///
+/// Guarded by `(id, attempts)` and `status = 'running'`, so a stalled worker whose lease already
+/// expired and was reclaimed by another worker (which incremented `attempts`), or whose job was
+/// already completed/failed/buried, cannot overwrite the current owner's lease.
+pub async fn extend_lease<'e>(ex: impl PgExecutor<'e>, id: i64, attempts: i32, lease_secs: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query(
+        "UPDATE jobs
+         SET locked_until = now() + make_interval(secs => $3), updated_at = now()
+         WHERE id = $1 AND status = 'running' AND attempts = $2",
+    )
+    .bind(id)
+    .bind(attempts)
+    .bind(lease_secs as f64)
+    .execute(ex)
+    .await
+    .map(|r| r.rows_affected() == 1)
+}
+
 pub async fn complete<'e>(ex: impl PgExecutor<'e>, id: i64) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE jobs SET status = 'done', locked_until = NULL, last_error = NULL, updated_at = now() WHERE id = $1")
         .bind(id)

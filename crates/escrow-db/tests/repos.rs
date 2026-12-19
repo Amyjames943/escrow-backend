@@ -703,3 +703,35 @@ async fn single_job_is_never_claimed_by_two_workers_concurrently(pool: PgPool) {
     }
     assert_eq!(claimed.len(), 1, "exactly one worker claims the single job");
 }
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn extend_lease_only_renews_while_owned_on_the_same_attempt(pool: PgPool) {
+    jobs::enqueue(&pool, "k", &payload(), Utc::now(), 3, None).await.unwrap();
+    let j = jobs::claim(&pool, &["k"], 2).await.unwrap().unwrap();
+    assert_eq!(j.attempts, 1);
+
+    // Owner extends the lease.
+    assert!(jobs::extend_lease(&pool, j.id, j.attempts, 120).await.unwrap());
+    let extended: bool = sqlx::query_scalar("SELECT locked_until > now() + interval '60 seconds' FROM jobs WHERE id = $1")
+        .bind(j.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(extended, "locked_until moved forward");
+
+    // Wrong attempt count is rejected.
+    assert!(!jobs::extend_lease(&pool, j.id, j.attempts + 1, 120).await.unwrap());
+
+    // Simulate expiry and reclaim by another worker (attempts becomes 2).
+    sqlx::query("UPDATE jobs SET locked_until = now() - interval '1 second' WHERE id = $1").bind(j.id).execute(&pool).await.unwrap();
+    let reclaimed = jobs::claim(&pool, &["k"], 30).await.unwrap().unwrap();
+    assert_eq!((reclaimed.id, reclaimed.attempts), (j.id, 2));
+
+    // The stale first owner cannot extend anymore; the new owner can.
+    assert!(!jobs::extend_lease(&pool, j.id, 1, 120).await.unwrap(), "stale attempt must not extend");
+    assert!(jobs::extend_lease(&pool, j.id, 2, 120).await.unwrap(), "current owner extends");
+
+    // Once completed, extending is refused.
+    jobs::complete(&pool, j.id).await.unwrap();
+    assert!(!jobs::extend_lease(&pool, j.id, 2, 120).await.unwrap(), "done job cannot be extended");
+}
