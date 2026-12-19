@@ -6,6 +6,7 @@
 //! CSRF tokens, OAuth state, wallet-link challenges) can be reviewed without any infrastructure.
 
 pub mod amounts;
+pub mod backoff;
 pub mod card;
 pub mod command;
 pub mod config;

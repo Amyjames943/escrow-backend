@@ -56,9 +56,13 @@ pub struct WorkerDeps {
     pub grace: ChronoDuration,
 }
 
-/// Seconds to wait before retrying a job that has failed `attempts` times: 4, 8, 16, ... capped at 15 minutes.
+/// Seconds to wait before retrying a job that has failed `attempts` times.
+///
+/// Base exponential schedule is 4, 8, 16, ... seconds capped at 15 minutes (900 s), with symmetric
+/// ±20% random jitter (rounded to whole seconds, at least ±1 s) so retries after an outage spread out.
 pub fn retry_backoff_secs(attempts: i32) -> i64 {
-    (1i64 << (attempts.clamp(1, 20) + 1)).min(15 * 60)
+    let base = (1i64 << (attempts.clamp(1, 20) + 1)).min(15 * 60);
+    escrow_core::backoff::jitter_secs(base, escrow_core::backoff::BACKOFF_JITTER_PCT)
 }
 
 fn payload_i64(job: &Job, key: &str) -> Result<i64, EngineError> {
@@ -411,14 +415,20 @@ async fn run_solvency_checks(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
     #[test]
-    fn backoff_grows_and_caps_at_fifteen_minutes() {
-        assert_eq!(retry_backoff_secs(1), 4);
-        assert_eq!(retry_backoff_secs(2), 8);
-        assert_eq!(retry_backoff_secs(5), 64);
-        assert_eq!(retry_backoff_secs(20), 900);
-        assert_eq!(retry_backoff_secs(0), 4);
-        assert_eq!(retry_backoff_secs(-3), 4);
+    fn backoff_grows_caps_and_stays_within_jitter_bounds() {
+        for (attempts, expected_low, expected_high) in [(-3, 3, 5), (0, 3, 5), (1, 3, 5), (2, 6, 10), (5, 51, 77), (20, 720, 1080)] {
+            for _ in 0..200 {
+                let secs = retry_backoff_secs(attempts);
+                assert!(
+                    (expected_low..=expected_high).contains(&secs),
+                    "attempts={attempts}: {secs}s outside [{expected_low}, {expected_high}]"
+                );
+            }
+        }
+        let samples: HashSet<i64> = (0..200).map(|_| retry_backoff_secs(20)).collect();
+        assert!(samples.len() > 1, "expected jittered retries to vary");
     }
 }
