@@ -349,6 +349,11 @@ paths:
         '404': { $ref: '#/components/responses/Error' }
         '409': { $ref: '#/components/responses/Error' }
         '422': { $ref: '#/components/responses/Error' }
+  /bounties/{id}/extend/build:
+    post:
+      tags: [Funding]
+      summary: Prepare the maintainer's `extend_deadline` transaction
+      description: The new deadline must be later than the current one and no more than the contract's maximum duration from now, otherwise the answer is `contract_error` with `InvalidDeadline`.
   /bounties/{id}/top-up/build:
     post:
       tags: [Funding]
@@ -358,6 +363,13 @@ paths:
       parameters: [{ $ref: '#/components/parameters/BountyId' }]
       requestBody:
         required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [deadline]
+              properties:
+                deadline: { type: integer, format: int64, description: New deadline in unix seconds }
         content: { application/json: { schema: { type: object, required: [amount], properties: { amount: { type: string, description: Positive amount in base units } } } } }
       responses:
         '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Xdr' } } } }
@@ -463,6 +475,67 @@ paths:
         '403': { $ref: '#/components/responses/Error' }
         '404': { $ref: '#/components/responses/Error' }
         '409': { $ref: '#/components/responses/Error' }
+  /admin/payouts/{id}/reconcile:
+    post:
+      tags: [Admin]
+      summary: Reconcile a FAILED payout that already has a submitted transaction hash
+      description: Reads the bounty from the chain and confirms, requeues, or reports the payout accordingly.
+      security: [{ sessionCookie: [], csrf: [] }]
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses:
+        '200':
+          description: Reconciled
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [outcome, chainStatus, txHash]
+                properties:
+                  outcome: { type: string, enum: [confirmed, requeued, reported] }
+                  chainStatus: { type: string }
+                  chainWinner: { type: [string, 'null'] }
+                  txHash: { type: string }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /admin/jobs:
+    get:
+      tags: [Admin]
+      summary: Paginated background jobs by status (default dead)
+      description: Lists jobs newest first with a safe payload summary, last error, and attempt counts so operators can inspect dead jobs without querying SQL directly.
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - { name: status, in: query, schema: { $ref: '#/components/schemas/JobStatus', default: dead } }
+        - { name: kind, in: query, schema: { type: string, maxLength: 100 } }
+        - { name: cursor, in: query, schema: { type: string, pattern: '^[0-9]{1,18}$' } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 50 } }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, nextCursor]
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/JobSummary' } }
+                  nextCursor: { type: [string, 'null'] }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+  /admin/jobs/{id}/requeue:
+    post:
+      tags: [Admin]
+      summary: Reset a dead background job to queued with fresh attempts
+      description: Resets `status` to `queued`, clears `attempts`, `lastError` and `lockedUntil`, wakes idle workers, and records a `job.requeue` audit entry. Returns 409 if the job is not `dead` or another queued job already holds its dedupe key.
+      security: [{ sessionCookie: [], csrf: [] }]
+      parameters: [{ name: id, in: path, required: true, schema: { type: string, pattern: '^[0-9]{1,18}$' } }]
+      responses:
+        '200': { description: Re-queued, content: { application/json: { schema: { $ref: '#/components/schemas/Ok' } } } }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
   /admin/repos/{id}/ai-reviews:
     put:
       tags: [Admin]
@@ -531,6 +604,23 @@ paths:
                         createdAt: { type: string, format: date-time }
                   nextCursor: { type: [string, 'null'] }
         '400': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+  /admin/audit/verify:
+    get:
+      tags: [Admin]
+      summary: Verify the integrity of the audit log hash chain
+      security: [{ sessionCookie: [] }]
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  verified: { type: boolean }
+                  lastVerified: { type: string, format: date-time }
+                  status: { type: string }
         '403': { $ref: '#/components/responses/Error' }
   /admin/status:
     get:
@@ -612,6 +702,22 @@ components:
         validUntil: { type: string, format: date-time, description: RFC 3339 time bound of the transaction; the signed XDR is worthless after it }
     BountyStatus: { type: string, enum: [OPEN, RELEASED, REFUNDED, DISPUTED, RESOLVED] }
     PayoutStatus: { type: string, enum: [PENDING_WALLET, QUEUED, SUBMITTED, CONFIRMED, FAILED, AWAITING_MAINTAINER] }
+    JobStatus: { type: string, enum: [queued, running, done, dead] }
+    JobSummary:
+      type: object
+      required: [id, kind, status, payloadSummary, attempts, maxAttempts, runAt, createdAt, updatedAt]
+      properties:
+        id: { type: string }
+        kind: { type: string }
+        status: { $ref: '#/components/schemas/JobStatus' }
+        payloadSummary: { type: string }
+        lastError: { type: [string, 'null'] }
+        attempts: { type: integer }
+        maxAttempts: { type: integer }
+        dedupeKey: { type: [string, 'null'] }
+        runAt: { type: string, format: date-time }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
     Health:
       type: object
       properties:

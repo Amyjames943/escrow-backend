@@ -84,6 +84,10 @@ Only the GitHub user who typed `/bounty` may build through the link (`403 not_re
 ```
 POST /bounties/{id}/release/build   →  { xdr, validUntil, winner }   only for a merged PR whose payout is AWAITING_MAINTAINER
 POST /bounties/{id}/refund/build    →  { xdr, validUntil }           the contract enforces deadline + 72 h grace
+POST /bounties/{id}/extend/build    →  { xdr, validUntil }           body { deadline } (unix seconds); later than now's deadline, within max duration
+```
+
+All three require your linked wallet to be the bounty's maintainer, and all three re-read the bounty from the chain first (`409 not_open` if it is no longer open). Every build also returns `validUntil` (RFC 3339, from the transaction's own time bound): a wallet has about ten minutes to sign, and an expired XDR must be rebuilt rather than signed.
 POST /bounties/{id}/top-up/build    { amount }  →  { xdr, validUntil }   amount in base units; bounty must be open
 ```
 
@@ -100,10 +104,12 @@ POST /admin/disputes/{id}/resolve/build        { arbiterAddress, winner?, winner
 POST /admin/disputes/{id}/reject               { note }
 GET  /admin/payouts?status=FAILED
 POST /admin/payouts/{id}/retry                 only FAILED payouts with no submitted transaction
+GET  /admin/jobs?status=dead                   inspect dead (or queued/running/done) background jobs
+POST /admin/jobs/{id}/requeue                  reset a dead job to queued with fresh attempts (audit-logged)
 GET  /admin/status
 ```
 
-`winnerBps` is the winner's share in basis points (0–10000); a winner is required when it is above 0, and at 0 the whole amount returns to the maintainer. A payout that has a transaction hash cannot be retried (`409 has_tx_hash`): verify it on chain instead, so a retry can never pay twice. Every admin build is written to the audit log.
+`winnerBps` is the winner's share in basis points (0–10000); a winner is required when it is above 0, and at 0 the whole amount returns to the maintainer. A payout that has a transaction hash cannot be retried (`409 has_tx_hash`): verify it on chain instead, so a retry can never pay twice. `GET /admin/jobs` defaults to `status=dead` and returns `{ items, nextCursor }` with each job's `kind`, concise `payloadSummary`, `lastError`, and attempt counts; `POST /admin/jobs/{id}/requeue` requires CSRF and resets a dead job back to `queued` with `attempts = 0` (`409 wrong_state` if not dead, `409 already_queued` if a queued job already shares its `dedupeKey`). Every admin build and requeue is written to the audit log.
 
 ## GitHub webhooks
 

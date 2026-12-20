@@ -964,14 +964,12 @@ impl Config {
         self.api_public_url.starts_with("https://")
     }
 
+    pub fn tokens(&self) -> crate::tokens::TokenRegistry {
+        crate::tokens::TokenRegistry::from_config(self)
+    }
+
     pub fn symbol_for(&self, token: &str) -> String {
-        if !self.token_usdc.is_empty() && token == self.token_usdc {
-            "USDC".into()
-        } else if !self.token_xlm.is_empty() && token == self.token_xlm {
-            "XLM".into()
-        } else {
-            format!("{}…", &token[..token.len().min(4)])
-        }
+        self.tokens().symbol_for(token)
     }
 
     pub fn explorer_tx(&self, hash: &str) -> String {

@@ -144,6 +144,8 @@ impl TxBuilder for FakeTxBuilder {
     async fn build_refund(&self, maintainer: &str, bounty_id: u64) -> Result<BuiltTx, ChainError> {
         self.record(format!("refund:{maintainer}:{bounty_id}"))
     }
+    async fn build_extend_deadline(&self, maintainer: &str, bounty_id: u64, new_deadline: u64) -> Result<BuiltTx, ChainError> {
+        self.record(format!("extend_deadline:{maintainer}:{bounty_id}:{new_deadline}"))
     async fn build_top_up(&self, maintainer: &str, bounty_id: u64, extra: i128) -> Result<BuiltTx, ChainError> {
         self.record(format!("top_up:{maintainer}:{bounty_id}:{extra}"))
     }

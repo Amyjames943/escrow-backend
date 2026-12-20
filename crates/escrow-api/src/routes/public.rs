@@ -8,7 +8,7 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use escrow_core::security::ct_eq;
+use escrow_core::{command::TokenSymbol, security::ct_eq};
 use escrow_db::{
     AiReview, Bounty, Payout, PullRequest,
     bounties::{self, ListFilter, Listed, RepoName, Sort},
@@ -72,8 +72,8 @@ pub async fn config(State(s): State<AppState>) -> ApiResult<Response> {
         "relayer": c.relayer,
         "treasury": c.treasury,
         "tokens": {
-            "USDC": s.cfg.tokens.usdc,
-            "XLM": s.cfg.tokens.xlm
+            "USDC": s.cfg.tokens.address_or_empty(TokenSymbol::Usdc),
+            "XLM": s.cfg.tokens.address_or_empty(TokenSymbol::Xlm)
         },
         "explorerTxTemplate": s.cfg.explorer_tx_template,
     });

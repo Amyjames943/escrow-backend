@@ -47,7 +47,7 @@ async fn decodes_every_real_event_in_the_retention_window() {
             total += 1;
             if let Some(ev) = e.decode().expect("real events must decode") {
                 tracked += 1;
-                println!("ledger {} {} bounty {}", e.ledger, ev.kind(), ev.bounty_id());
+                println!("ledger {} {} bounty {:?}", e.ledger, ev.kind(), ev.bounty_id());
             }
         }
         if cursor_ledger(&page.cursor) + 1 >= page.latest_ledger {

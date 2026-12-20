@@ -4,13 +4,14 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
 use chrono::Utc;
 use escrow_chain::{RawEvent, keys::Signer};
+use escrow_core::TokenRegistry;
 use escrow_db::Db;
 use escrow_engine::{
-    commands::{CommandDeps, TokenTable},
+    commands::CommandDeps,
     dispatch::DispatchDeps,
     indexer::IndexerDeps,
     pulls::PullDeps,
-    sync::{GithubNotifier, SyncDeps, Tokens},
+    sync::{GithubNotifier, SyncDeps},
 };
 use escrow_payouts::PayoutDeps;
 use escrow_testkit::{FakeChain, FakeEvents, FakeGithub};
@@ -123,6 +124,11 @@ pub fn resolved(id: u64, winner: Option<&str>, ledger: u32, n: u32) -> RawEvent 
         n,
     )
 }
+pub fn fees_withdrawn(token: &str, treasury: &str, amount: i128, ledger: u32, n: u32) -> RawEvent {
+    let mut e = raw("fees_withdrawn", 0, map(vec![("treasury", a(treasury)), ("amount", i128v(amount))]), ledger, n);
+    e.topics_b64[2] = b64(&a(token));
+    e
+}
 pub fn paused_event(ledger: u32, n: u32) -> RawEvent {
     let mut e = raw("paused", 0, map(vec![]), ledger, n);
     e.topics_b64.truncate(2);
@@ -166,7 +172,7 @@ impl World {
             db: self.db.clone(),
             gh: self.gh.clone(),
             web_url: "https://app.example".into(),
-            tokens: Tokens { usdc: TOKEN_USDC.into(), xlm: TOKEN_XLM.into() },
+            tokens: TokenRegistry::new(Some(TOKEN_USDC), Some(TOKEN_XLM)),
             explorer_template: "https://explorer.example/tx/{hash}".into(),
             refund_grace: chrono::Duration::hours(72),
         }
@@ -176,8 +182,11 @@ impl World {
         CommandDeps {
             db: self.db.clone(),
             gh: self.gh.clone(),
+            chain: self.chain.clone(),
             web_url: "https://app.example".into(),
-            tokens: TokenTable { usdc: Some(TOKEN_USDC.into()), xlm: Some(TOKEN_XLM.into()), min: 10_000_000, max: 5_000_000_000 },
+            tokens: TokenRegistry::new(Some(TOKEN_USDC), Some(TOKEN_XLM)),
+            min_amount: 10_000_000,
+            max_amount: 5_000_000_000,
             min_days: 1,
             max_days: 90,
             reviews,

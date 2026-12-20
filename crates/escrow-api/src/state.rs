@@ -1,8 +1,8 @@
 use crate::{limiter::RateLimiter, login::GithubLogin, metrics::Metrics};
 use chrono::{DateTime, Utc};
 use escrow_chain::{ChainReader, TxBuilder};
+use escrow_core::TokenRegistry;
 use escrow_db::Db;
-use escrow_engine::sync::Tokens;
 use escrow_payouts::PayoutDeps;
 use serde_json::Value;
 use std::sync::Arc;
@@ -22,7 +22,7 @@ pub struct ApiConfig {
     pub trust_proxy_hops: usize,
     pub metrics_token: Option<String>,
     pub explorer_tx_template: String,
-    pub tokens: Tokens,
+    pub tokens: TokenRegistry,
     pub network: String,
     /// When true (process also runs the indexer), indexer lag fails `/health`.
     pub check_indexer_lag: bool,
